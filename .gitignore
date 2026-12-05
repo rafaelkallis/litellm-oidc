@@ -1,8 +1,8 @@
-# Binaries
+# Binaries (root-level build outputs)
 /bin/
 /dist/
-companion
-litellm-oidc-companion
+/companion
+/litellm-oidc-companion
 
 # Test artifacts
 *.test
