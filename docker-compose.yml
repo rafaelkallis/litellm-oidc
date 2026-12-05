@@ -12,11 +12,8 @@ services:
       - ./config.example.yaml:/etc/litellm-oidc/config.yaml:ro
     depends_on:
       - litellm-stub
-    healthcheck:
-      test: ["CMD", "/litellm-oidc", "-help"]
-      interval: 30s
-      timeout: 3s
-      retries: 3
+    # No container healthcheck: distroless has no shell/curl. Use K8s
+    # httpGet probes against /healthz once wired.
     restart: unless-stopped
 
   # Placeholder upstream. Later flights replace this with a real mock LiteLLM
