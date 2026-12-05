@@ -226,6 +226,11 @@ func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request) {
 			body = result.Body
 			contentLength = int64(result.Length)
 		}
+		if contentLength < 0 {
+			// The inbound request was chunked; the body is now fully
+			// buffered, so the exact length is known.
+			contentLength = int64(len(body))
+		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = contentLength
 		r.Header.Set("Content-Length", strconv.FormatInt(contentLength, 10))
