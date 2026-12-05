@@ -1,0 +1,29 @@
+# Development compose stack: companion + stub LiteLLM + placeholder Pocket ID.
+# Mounts the repo config directly and passes through a dev service key.
+services:
+  companion:
+    build: .
+    image: litellm-oidc-companion:dev
+    ports:
+      - "8080:8080"
+    environment:
+      - LITELLM_SERVICE_API_KEY=${LITELLM_SERVICE_API_KEY:-dev-service-key}
+    volumes:
+      - ./config.example.yaml:/etc/litellm-oidc/config.yaml:ro
+    depends_on:
+      - litellm-stub
+      - pocketid-stub
+
+  # Stub LiteLLM proxy. Later flights replace this with a mock that verifies
+  # injected x-litellm-* headers and streams SSE responses.
+  litellm-stub:
+    image: gcr.io/distroless/static-debian12:nonroot
+    command: ["true"]
+    restart: "no"
+
+  # Placeholder Pocket ID issuer. Later flights add a mock OIDC provider
+  # serving /.well-known/openid-configuration and a JWKS endpoint.
+  pocketid-stub:
+    image: gcr.io/distroless/static-debian12:nonroot
+    command: ["true"]
+    restart: "no"

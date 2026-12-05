@@ -1,0 +1,27 @@
+# Production-shaped compose stack for litellm-oidc-companion.
+# Secrets are injected via environment variables, never committed.
+services:
+  companion:
+    build: .
+    image: litellm-oidc-companion:local
+    ports:
+      - "8080:8080"
+    environment:
+      - LITELLM_SERVICE_API_KEY=${LITELLM_SERVICE_API_KEY:?set LITELLM_SERVICE_API_KEY in your environment}
+    volumes:
+      - ./config.example.yaml:/etc/litellm-oidc/config.yaml:ro
+    depends_on:
+      - litellm-stub
+    healthcheck:
+      test: ["CMD", "/litellm-oidc-companion", "-help"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  # Placeholder upstream. Later flights replace this with a real mock LiteLLM
+  # proxy that records headers and streams responses.
+  litellm-stub:
+    image: gcr.io/distroless/static-debian12:nonroot
+    command: ["true"]
+    restart: "no"
