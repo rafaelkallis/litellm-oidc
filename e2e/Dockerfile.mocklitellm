@@ -1,0 +1,21 @@
+# Builds the standalone mock LiteLLM upstream. Multi-stage: pinned builder ->
+# distroless static, mirroring the companion image conventions.
+FROM golang:1.26-alpine AS build
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY mocklitellm/ mocklitellm/
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" \
+    -o /out/mocklitellm ./mocklitellm
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY --from=build /out/mocklitellm /mocklitellm
+
+EXPOSE 9092
+USER nonroot:nonroot
+
+ENTRYPOINT ["/mocklitellm"]
