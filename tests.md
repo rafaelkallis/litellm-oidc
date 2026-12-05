@@ -1,177 +1,101 @@
-# Specification: `litellm-oidc-companion`
+# Test Suite Specification: `litellm-oidc-companion`
 
-## 1. Goal & Scope
-
-### Goal
-Build `litellm-oidc-companion`, a low-overhead, stateless, containerized reverse-proxy companion service deployed in Kubernetes directly in front of **LiteLLM Proxy**. It authenticates incoming requests using **Pocket ID** OIDC JWTs, authorizes and normalizes tenant/hierarchy context (`org`, `team`, `project`, `user`, `client`), injects trusted LiteLLM attribution and service-auth headers without requiring LiteLLM enterprise features or custom LiteLLM `custom_auth` hooks, and streams responses back with minimal overhead.
-
-### In Scope
-- Validating incoming `Authorization: Bearer <jwt>` OIDC tokens against Pocket ID's OIDC discovery / JWKS endpoint (`iss`, `aud`, `exp`, `nbf`, signature).
-- Caching Pocket ID JWKS keys in memory with background refresh and immediate refresh on unknown `kid` (with rate-limited cooldown).
-- Extracting user, org, team, and client attributes from configurable JWT claims and resolving/validating `project_id` from configurable sources (request header, query/default, or claim mapping).
-- Stripping untrusted incoming `x-litellm-*` headers from clients and injecting trusted LiteLLM service authentication and spend/log/tag/trace headers.
-- Streaming HTTP requests and responses (including Server-Sent Events `text/event-stream` and chunked transfer) to and from LiteLLM with low latency and minimal memory buffering.
-- Exposing `/healthz` (liveness) and `/readyz` (readiness) endpoints and Prometheus-compatible metrics on a separate or dedicated path.
-
-### Out of Scope
-- Replacing **Envoy AI Gateway** at the cluster ingress/edge or mutating Envoy edge policies.
-- Modifying LiteLLM source code or installing LiteLLM enterprise licenses / `custom_auth` Python hooks.
-- Full financial invoicing, tax calculation, or external customer billing ledgers (handled downstream from LiteLLM spend logs / Langfuse / reporting jobs).
-- Serving human browser login UIs or managing Pocket ID users/groups.
+This document defines the acceptance, unit, integration, and end-to-end test cases required to verify that `litellm-oidc-companion` meets all functional and non-functional requirements in `litellm_oidc_companion_spec.md`. Passing this suite is the verification gate that all specified functionality is implemented.
 
 ---
 
-## 2. Architecture & Request Flow
+## 1. Test Conventions & Harness Requirements
 
-```text
-[Client (e.g., Claude Code)]
-       |  Authorization: Bearer <Pocket ID JWT>
-       v
-[Envoy AI Gateway]  (edge TLS, routing, optional edge rate limits; no header rewrite required)
-       |
-       v
-[litellm-oidc-companion]  (K8s Deployment/Service, internal cluster traffic)
-       |  1. Extract & validate Bearer JWT via Pocket ID JWKS
-       |  2. Resolve & authorize org_id, team_id, project_id, user_id, client_id
-       |  3. Strip incoming x-litellm-* headers; apply configurable body rules (JSON only)
-       |  4. Attach LiteLLM service key + x-litellm-end-user-id + metadata + tags + trace-id
-       v
-[LiteLLM Proxy]  (stock OSS proxy; forwards traces/costs to Langfuse & spend logs)
-```
+- **Mock Upstream LiteLLM Server:** An HTTP/HTTPS test server that records received request method, path, query string, headers, and body bytes, supports configurable status codes, supports Server-Sent Events (`text/event-stream`) and chunked responses, and detects client disconnects (`r.Context().Done()`).
+- **Mock OIDC / JWKS Server:** A test server exposing `/.well-known/openid-configuration` and `/jwks.json` with RSA/EC signing keys, supporting key rotation, unknown `kid` triggers, and configurable response delays/errors.
+- **Test Clock / Token Minting:** Helper to sign valid and invalid JWTs with custom `iss`, `aud`, `sub`, `exp`, `nbf`, `iat`, `kid`, and arbitrary claim structures (strings, arrays, nested objects).
+- **Log & Metrics Capture:** Capture structured JSON logs emitted by the companion service and scrape `/metrics` (Prometheus exposition format) during test runs.
 
 ---
 
-## 3. Functional Requirements
+## 2. FR-1: OIDC JWT Authentication Tests
 
-### FR-1: OIDC JWT Authentication
-- Read bearer token from `Authorization: Bearer <token>`. Return `401 Unauthorized` (`WWW-Authenticate: Bearer`) if missing, malformed, expired, invalid signature, or mismatched `iss` / `aud`.
-- Fetch JWKS from configured `oidc.jwks_url` (or discover via `oidc.issuer_url` + `/.well-known/openid-configuration`).
-- Cache keys in memory; refresh periodically and on cache miss (`kid` not found), guarding refresh storms with singleflight/mutex and backoff.
-
-### FR-2: Claim Extraction & Hierarchy Resolution
-- Extract configured fields from JWT claims (supporting nested claim paths or arrays, e.g., `sub`, `email`, `preferred_username`, `client_id` / `azp`, `org_id`, `teams` / `groups`):
-  - `user_id` (required; typically `sub` or configurable claim).
-  - `org_id` (configurable claim or static default).
-  - `team_id` (configurable claim or first matching group/team; support configurable fallback/default).
-  - `client_id` (from `azp` / `client_id` / custom claim, with fallback to request header like `x-client-name` if allowed or `"unknown"`).
-  - `project_id` (from configurable header such as `x-project-id` or claim/default; validate against configured allowlist/org-team rules; configurable behavior on missing/disallowed project: `reject` with `400`/`403` or `fallback_default`).
-
-### FR-3: Header Sanitization & Injection
-- **Strip on ingress (before forwarding):** Remove all incoming `x-litellm-*` headers (and any configured spoofable identity headers) sent by callers.
-- **Inject service auth:** Set `Authorization: Bearer <litellm.service_api_key>` (or configured header name).
-- **Populate LiteLLM headers (configurable names/templates):**
-  - `x-litellm-end-user-id`: `<user_id>`
-  - `x-litellm-spend-logs-metadata`: Compact JSON string containing configured keys, e.g.:
-    `{"org_id":"...","team_id":"...","project_id":"...","client_id":"...","auth_sub":"...","email":"..."}`
-  - `x-litellm-tags`: Comma-separated normalized tags (configurable format and order), e.g.:
-    `org:<org_id>,team:<team_id>,project:<project_id>,client:<client_id>`
-  - `x-litellm-trace-id`: Preserve incoming `x-trace-id` / `x-request-id` / `traceparent` trace ID if present and valid; otherwise generate a UUIDv4/ULID and return it in the response header as well.
-  - Optional governance/reliability headers if configured (e.g., `x-litellm-enable-message-redaction`, `x-litellm-timeout`, `x-litellm-num-retries`).
-
-### FR-4: Request Body Handling (Configurable)
-- Only inspect JSON bodies (`Content-Type` starts with `application/json`) on chat/completion/responses/messages/embedding paths when `body_policy.enabled: true`.
-- Never buffer or parse non-JSON / binary / streaming upload payloads (`multipart/form-data`, audio, image edits, file uploads, batch uploads); stream them directly.
-- Support configurable modes for `tags` and `user` in JSON bodies: `ignore`, `strip`, `merge_allowlisted` (preserving system-generated `org:`/`team:`/`project:`/`client:` tags), or `overwrite`.
-- Keep modified JSON valid and update `Content-Length` accurately (or use chunked transfer encoding).
-
-### FR-5: Route Filtering & Streaming Proxy
-- Proxy allowed methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) and paths to `litellm.base_url`, preserving path, query string, and streaming responses (`text/event-stream`, chunked encoding) without buffering full response bodies.
-- Block or reject configured admin/management paths (e.g., `/key/*`, `/user/*`, `/team/*`, `/organization/*`, `/global/*`, `/config/*`, `/ui`) with `403` or `404` unless explicitly enabled.
-
-### FR-6: Observability & Health
-- Emit structured JSON access/audit logs per request (timestamp, `trace_id`, `user_id`, `org_id`, `team_id`, `project_id`, `client_id`, HTTP method, path, upstream status, latency, error reason—never logging raw JWTs or prompt/completion bodies by default).
-- Expose `/healthz` and `/readyz` (checking JWKS readiness / config validity) and `/metrics` (request counts by status/client/org, auth failures, upstream latency, active streams).
+| ID | Test Name | Setup / Input | Expected Result |
+| :--- | :--- | :--- | :--- |
+| `TC-AUTH-01` | Valid JWT accepted | Valid signed JWT matching configured `issuer_url`, `audiences`, and active JWKS key; future `exp`, past/current `nbf`. | Request passes auth and is forwarded to upstream LiteLLM. |
+| `TC-AUTH-02` | Missing Authorization header | Request with no `Authorization` header. | Returns `401 Unauthorized` with `WWW-Authenticate: Bearer`; upstream not called. |
+| `TC-AUTH-03` | Malformed Authorization scheme or token | `Authorization: Basic ...`, `Authorization: Bearer`, or `Authorization: Bearer not-a-jwt`. | Returns `401 Unauthorized` with `WWW-Authenticate: Bearer`; upstream not called. |
+| `TC-AUTH-04` | Invalid signature | JWT signed with an untrusted private key. | Returns `401 Unauthorized`; upstream not called. |
+| `TC-AUTH-05` | Expired token (`exp` in past) | JWT with `exp` in the past (outside any allowed clock skew). | Returns `401 Unauthorized`; upstream not called. |
+| `TC-AUTH-06` | Not-yet-valid token (`nbf` in future) | JWT with `nbf` in the future. | Returns `401 Unauthorized`; upstream not called. |
+| `TC-AUTH-07` | Issuer mismatch (`iss`) | Validly signed JWT with `iss` not matching `oidc.issuer_url`. | Returns `401 Unauthorized`; upstream not called. |
+| `TC-AUTH-08` | Audience mismatch (`aud`) | Validly signed JWT with `aud` not containing any configured `oidc.audiences`. | Returns `401 Unauthorized`; upstream not called. |
+| `TC-AUTH-09` | JWKS caching avoids repeated fetches | Send 20 valid requests sequentially using cached key. | JWKS endpoint is fetched once (or only per refresh interval), not 20 times. |
+| `TC-AUTH-10` | Unknown `kid` triggers JWKS refresh | Rotate signing key on mock JWKS server; send request with new `kid`. | Companion refreshes JWKS on `kid` miss and accepts the valid token signed with the new key. |
+| `TC-AUTH-11` | JWKS refresh cooldown prevents storm | Send 20 requests with an unknown/bogus `kid` within `jwks_min_refresh_cooldown`. | JWKS refresh attempts are throttled/coalesced according to cooldown rather than hammering JWKS on every request. |
+| `TC-AUTH-12` | JWKS endpoint unavailable at startup / runtime | JWKS endpoint returns `500` or times out. | `/readyz` reflects unready state when initial JWKS cannot be loaded; failing JWKS refresh does not wipe out previously cached valid keys. |
 
 ---
 
-## 4. Non-Functional Requirements & Concerns
+## 3. FR-2: Claim Extraction & Hierarchy Resolution Tests
 
-- **Runtime & Resource Footprint:** Implement in **Go** (single static binary, distroless/scratch container image, target `< 30 MiB` steady-state memory and `< 5 ms` p99 proxy overhead excluding upstream LLM latency).
-- **Security & Anti-Spoofing:**
-  - Never trust client-supplied `x-litellm-*` headers.
-  - Enforce network policies in Kubernetes so LiteLLM only accepts traffic from `litellm-oidc-companion` (and authorized internal jobs), not directly from pods/ingress.
-  - Never log bearer tokens, API keys, or sensitive payloads in structured logs or error messages.
-- **Reliability & Timeouts:**
-  - Configure distinct timeouts: short timeout for JWKS/metadata fetches, generous stream/response timeout for long LLM generations/tool loops, and explicit client-disconnect context cancellation so abandoned streams don't leak goroutines or connections.
-  - Watch HTTP header size limits (`x-litellm-spend-logs-metadata` should stay compact, e.g., `< 2 KB`).
-- **Configurability & Hot Reload:**
-  - Support a YAML config file mounted from a Kubernetes `ConfigMap` plus secrets via environment variables (`LITELLM_SERVICE_API_KEY`, etc.), with safe atomic reload on `SIGHUP` or file change without dropping active streams.
-
----
-
-## 5. Proposed Configuration Schema (Reference)
-
-```yaml
-server:
-  listen_addr: ":8080"
-  read_header_timeout: "5s"
-  stream_response_timeout: "300s"
-  max_header_bytes: 32768
-
-oidc:
-  issuer_url: "https://auth.example.com"
-  jwks_url: "https://auth.example.com/.well-known/jwks.json"
-  audiences: ["litellm-gateway"]
-  jwks_refresh_interval: "15m"
-  jwks_min_refresh_cooldown: "10s"
-
-litellm:
-  base_url: "http://litellm.ai-stack.svc.cluster.local:4000"
-  service_api_key_env: "LITELLM_SERVICE_API_KEY"
-  blocked_path_prefixes:
-    - "/ui"
-    - "/key/"
-    - "/user/"
-    - "/team/"
-    - "/organization/"
-    - "/global/"
-    - "/spend/"
-    - "/config/"
-
-mapping:
-  user_id_claim: "sub"
-  email_claim: "email"
-  client_id_claims: ["azp", "client_id", "client"]
-  default_client_id: "unknown-client"
-  org_id_claim: "org_id"
-  default_org_id: "default-org"
-  team_id_claim: "teams"        # if array, picks first matching or mapped team
-  default_team_id: "default-team"
-  project_header: "x-project-id"
-  default_project_id: "default-project"
-  missing_project_policy: "default" # "default" | "reject"
-  allowed_projects_by_org: {}       # optional map[org_id][]project_id
-
-headers:
-  strip_prefixes: ["x-litellm-"]
-  end_user_id_header: "x-litellm-end-user-id"
-  metadata_header: "x-litellm-spend-logs-metadata"
-  tags_header: "x-litellm-tags"
-  trace_id_header: "x-litellm-trace-id"
-  tag_format:
-    - "org:{org_id}"
-    - "team:{team_id}"
-    - "project:{project_id}"
-    - "client:{client_id}"
-
-body_policy:
-  enabled: true
-  max_json_body_bytes: 4194304
-  tags_mode: "merge_allowlisted" # "ignore" | "strip" | "merge_allowlisted" | "overwrite"
-  allowed_client_tags_prefix: "" # e.g., "custom:" if allowing safe client tags
-
-observability:
-  log_level: "info"
-  metrics_path: "/metrics"
-  healthz_path: "/healthz"
-  readyz_path: "/readyz"
-```
+| ID | Test Name | Setup / Input | Expected Result |
+| :--- | :--- | :--- | :--- |
+| `TC-MAP-01` | Standard user & org extraction | JWT with `sub: "user-123"`, `org_id: "org-acme"`, `email: "dev@acme.io"`. | `user_id` resolves to `"user-123"`, `org_id` to `"org-acme"`, `email` captured for metadata. |
+| `TC-MAP-02` | Client ID from `azp` / `client_id` / `client` | Test tokens with `azp: "claude-code"`, or `client_id: "cli-tool"`, or `client: "cursor"`. | Companion resolves `client_id` in configured claim precedence order. |
+| `TC-MAP-03` | Client ID fallback to default | Token has none of the configured `client_id_claims` and no allowed client header. | `client_id` falls back to `mapping.default_client_id`. |
+| `TC-MAP-04` | Team extraction from array claim | JWT has `teams: ["team-platform", "team-core"]`. | Companion resolves `team_id` deterministically (e.g., first matching/allowed team). |
+| `TC-MAP-05` | Default org & team fallback | JWT omits `org_id` and `teams`. | `org_id` and `team_id` fall back to `default_org_id` and `default_team_id`. |
+| `TC-MAP-06` | Project resolved from header | Request includes `x-project-id: "proj-payments"` and it is allowed for the org. | `project_id` resolves to `"proj-payments"`. |
+| `TC-MAP-07` | Missing project with `default` policy | `missing_project_policy: "default"`, no `x-project-id` header. | `project_id` resolves to `default_project_id`. |
+| `TC-MAP-08` | Missing project with `reject` policy | `missing_project_policy: "reject"`, no `x-project-id` header. | Request is rejected with `400 Bad Request` (or `403` per config) before reaching upstream. |
+| `TC-MAP-09` | Disallowed project rejected | `allowed_projects_by_org` restricts `org-acme` to `["proj-a"]`; request sends `x-project-id: "proj-b"`. | Request is rejected with `403 Forbidden` (or configured status) and not forwarded to LiteLLM. |
 
 ---
 
-## 6. Future Work
+## 4. FR-3: Header Sanitization & Injection Tests
 
-- **Backend Adapter Abstraction:** Extract header/metadata emission behind an internal `UpstreamMapper` interface so swapping LiteLLM for another gateway (e.g., Bifrost or a custom router) only adds a new mapper implementation.
-- **W3C Baggage & OpenTelemetry Propagation:** Emit or parse W3C `baggage` and `traceparent` headers alongside OpenTelemetry spans for deeper end-to-end tracing across Envoy, the companion service, LiteLLM, and Langfuse.
-- **External Policy / Project Lookup:** Add an optional cached policy/OPA/database lookup to authorize `project_id` dynamically per user/team when static config is no longer sufficient.
-- **Dedicated Audit Log Sink:** Ship companion structured audit events (authentication failures, project denials, and request attribution records) to an append-only audit store (e.g., PostgreSQL, ClickHouse, or Loki) alongside Langfuse traces.
+| ID | Test Name | Setup / Input | Expected Result |
+| :--- | :--- | :--- | :--- |
+| `TC-HDR-01` | Strip untrusted `x-litellm-*` headers | Client sends `x-litellm-end-user-id: "spoofed"`, `x-litellm-tags: "evil:tag"`, `x-litellm-spend-logs-metadata: "{\"org_id\":\"hack\"}"`. | All incoming `x-litellm-*` headers are stripped or overwritten from verified JWT claims/config; `"spoofed"` and `"evil:tag"` never reach LiteLLM. |
+| `TC-HDR-02` | Client bearer token replaced with service key | Client sends `Authorization: Bearer <oidc-jwt>`. | Upstream request to LiteLLM has `Authorization: Bearer <litellm.service_api_key>`, not the client's OIDC JWT. |
+| `TC-HDR-03` | End-user header injected | Valid token with `sub: "u-42"`. | Upstream receives `x-litellm-end-user-id: "u-42"`. |
+| `TC-HDR-04` | Spend logs metadata JSON injected | Resolved `org_id`, `team_id`, `project_id`, `client_id`, `auth_sub`. | Upstream receives `x-litellm-spend-logs-metadata` as valid compact JSON containing those fields. |
+| `TC-HDR-05` | Tags header formatted per config | `tag_format: ["org:{org_id}", "team:{team_id}", "project:{project_id}", "client:{client_id}"]`. | Upstream receives `x-litellm-tags` matching the exact formatted comma-separated tag list. |
+| `TC-HDR-06` | Trace ID preserved or generated | Case A: Request sends `x-trace-id: "trace-abc-123"`. Case B: Request sends no trace header. | Case A: Upstream and response receive `trace-abc-123`. Case B: Non-empty generated trace ID is sent upstream and echoed in response header. |
+| `TC-HDR-07` | Optional governance headers injected | Governance/reliability headers enabled in config (e.g., redaction, timeout, retries). | Corresponding `x-litellm-*` headers are present on the upstream request. |
+
+---
+
+## 5. FR-4: Request Body Handling Tests
+
+| ID | Test Name | Setup / Input | Expected Result |
+| :--- | :--- | :--- | :--- |
+| `TC-BODY-01` | `tags_mode: "strip"` | POST JSON to `/v1/chat/completions` with `{"model":"gpt-4o","tags":["user-tag"],"messages":[]}`. | Upstream JSON body has `"tags"` removed while remaining valid JSON; system tags still sent in `x-litellm-tags`. |
+| `TC-BODY-02` | `tags_mode: "merge_allowlisted"` | `allowed_client_tags_prefix: "custom:"`; body sends `tags: ["custom:exp1", "disallowed"]`. | Upstream body retains `"custom:exp1"` and drops `"disallowed"`; header still contains system tags. |
+| `TC-BODY-03` | `tags_mode: "overwrite"` | Body sends `tags: ["old"]`. | Upstream body `"tags"` is replaced with resolved system tags. |
+| `TC-BODY-04` | `tags_mode: "ignore"` | Body sends `tags: ["keep-me"]`. | Upstream body is untouched with respect to `tags`. |
+| `TC-BODY-05` | Content-Length accuracy after JSON mutation | Mutate JSON body so byte length changes; inspect upstream request headers and body. | Upstream receives exact byte count matching `Content-Length` (or valid chunked framing) with no truncation or trailing garbage. |
+| `TC-BODY-06` | Non-JSON / multipart / binary passthrough | POST `multipart/form-data` (e.g., `/v1/audio/transcriptions` or `/v1/files`) with `body_policy.enabled: true`. | Payload is streamed without JSON parsing errors or buffering breakage; headers/auth are still applied. |
+| `TC-BODY-07` | Oversized JSON body handling | Send JSON payload exceeding `max_json_body_bytes`. | Returns `413 Payload Too Large` (or streams/rejects per policy) without exhausting memory. |
+
+---
+
+## 6. FR-5: Route Filtering & Streaming Proxy Tests
+
+| ID | Test Name | Setup / Input | Expected Result |
+| :--- | :--- | :--- | :--- |
+| `TC-ROUTE-01` | Standard chat/messages/responses proxy | POST `/v1/chat/completions`, POST `/v1/messages`, POST `/v1/responses`, GET `/v1/models` with query params. | Forwarded to matching path + query string on LiteLLM; response status, headers, and body returned to client. |
+| `TC-ROUTE-02` | SSE streaming (`text/event-stream`) | Upstream streams 5 SSE chunks with delays between chunks over 2+ seconds. | Client receives each SSE event incrementally as it arrives (not buffered until stream completion). |
+| `TC-ROUTE-03` | Blocked admin/UI paths rejected | Request to `/ui`, `/key/generate`, `/user/info`, `/team/list`, `/organization/info`, `/config/info`. | Rejected with `403 Forbidden` (or `404 Not Found` per config) before hitting LiteLLM. |
+| `TC-ROUTE-04` | Disallowed HTTP method rejected | Request with unsupported method (e.g., `TRACE` or `CONNECT`). | Rejected with `405 Method Not Allowed` or `400 Bad Request`. |
+| `TC-ROUTE-05` | Client disconnects mid-stream | Client closes connection while SSE stream is active. | Companion cancels upstream context promptly; mock upstream observes context cancellation and no goroutine/FD leak occurs. |
+| `TC-ROUTE-06` | Upstream 5xx / timeout handling | Upstream returns `502`/`503` or stalls past configured timeout. | Companion returns appropriate error status and logs failure cleanly without crashing. |
+
+---
+
+## 7. FR-6 & NFR: Observability, Security, Config Reload & Performance Tests
+
+| ID | Test Name | Setup / Input | Expected Result |
+| :--- | :--- | :--- | :--- |
+| `TC-OBS-01` | Structured access log fields & safety | Complete a request with a valid JWT and prompt body. | Log entry is valid JSON containing `trace_id`, `user_id`, `org_id`, `team_id`, `project_id`, `client_id`, method, path, status, and latency; does **not** contain raw JWT, service API key, or prompt text. |
+| `TC-OBS-02` | Liveness and readiness probes | Call `/healthz` and `/readyz`. | `/healthz` returns `200 OK` when process is healthy; `/readyz` returns `200 OK` when config and JWKS are ready, and non-`200` when not ready. |
+| `TC-OBS-03` | Prometheus `/metrics` endpoint | Make requests across clients/statuses, then scrape `/metrics`. | Returns valid Prometheus metrics including request counts, auth failures, and active stream/latency metrics. |
+| `TC-CFG-01` | Hot reload via `SIGHUP` | Update config file (e.g., `default_project_id` or `allowed_projects_by_org`) and send `SIGHUP` while a stream is active. | Active stream completes uninterrupted; subsequent requests use the reloaded configuration. |
+| `TC-CFG-02` | Invalid config reload is safe | Write malformed YAML and send `SIGHUP`. | Reload fails safely, logs error, and keeps the last known good configuration active. |
+| `TC-NFR-01` | Overhead & memory budget check | Run concurrent load test (e.g., 100+ RPS against fast mock upstream). | Proxy overhead stays low (target `< 5 ms` p99 added latency) and container RSS stays well within budget (target `< 30 MiB` steady state). |
