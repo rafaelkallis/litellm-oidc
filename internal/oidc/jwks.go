@@ -12,11 +12,11 @@ import (
 	"context"
 	"crypto/rsa"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"strings"
@@ -225,7 +225,7 @@ func (j jwk) rsaKey() (*Key, error) {
 		return nil, fmt.Errorf("oidc: decode jwk exponent: %w", err)
 	}
 	e := new(big.Int).SetBytes(eBytes)
-	if !e.IsInt64() || e.Int64() < 1 || e.Int64() > int64(binary.MaxVarintLen32) {
+	if !e.IsInt64() || e.Int64() < 1 || e.Int64() > math.MaxUint32 {
 		return nil, errors.New("oidc: jwk exponent out of range")
 	}
 	return &Key{
