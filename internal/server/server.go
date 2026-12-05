@@ -28,6 +28,12 @@
 //     the body streams through untouched (TC-BODY-06).
 //  8. Trace ID resolution, header injection into a CLONE of the stripped
 //     headers, then proxy.Forward.
+//
+// Every pipeline request is wrapped by logPipeline (accesslog.go), which
+// emits one obs.AccessEntry per request — including rejections — with
+// latency measured from pipeline entry to handler return (for SSE that is
+// end of stream). Health and metrics endpoints are deliberately not
+// access-logged.
 package server
 
 import (
@@ -128,7 +134,7 @@ func New(cfg *RuntimeConfig, p Proxy, metrics Metrics, opts Options) *Server {
 			mux.Handle(opts.MetricsPath, h.Handler())
 		}
 	}
-	mux.HandleFunc("/", s.servePipeline)
+	mux.Handle("/", s.logPipeline(s.servePipeline))
 	s.mux = mux
 	return s
 }
@@ -153,12 +159,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // servePipeline runs steps 2-8 of the package-comment pipeline for one
-// request. It always uses the config snapshot current at entry.
-func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request) {
+// request. It always uses the config snapshot current at entry. The
+// access-log wrapper (logPipeline) supplies st — nil only for health and
+// metrics paths, which skip the pipeline steps below entirely.
+func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request, st *pipelineState) {
 	cfg := s.cfg
 
 	// Method allow-list before anything expensive (TC-ROUTE-04).
 	if !AllowedMethods[r.Method] {
+		st.reject(w, "method_not_allowed")
 		w.Header().Set("Allow", "GET, POST, PUT, PATCH, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -167,12 +176,12 @@ func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request) {
 	// 1. Authenticate (FR-1, TC-AUTH-*).
 	token, err := bearerToken(r)
 	if err != nil {
-		s.authFailure(w, obs.ReasonMissingToken, err)
+		s.authFailure(w, st, obs.ReasonMissingToken, err)
 		return
 	}
 	claims, err := cfg.Validator.ParseAndValidate(token)
 	if err != nil {
-		s.authFailure(w, authFailureReason(err), err)
+		s.authFailure(w, st, authFailureReason(err), err)
 		return
 	}
 
@@ -186,12 +195,16 @@ func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request) {
 	// headers (FR-2, TC-MAP-*).
 	res, err := mapping.Resolve(claims.Raw, r.Header, cfg.MappingOptions)
 	if err != nil {
-		s.mappingError(w, err)
+		s.mappingError(w, st, err)
 		return
 	}
 
+	// Identity is now fully resolved; record it for the access log.
+	st.recordIdentity(res)
+
 	// 4. Route filtering after auth, before proxying (TC-ROUTE-03).
 	if isBlockedPath(r.URL.Path, s.opts.BlockedPathPrefixes) {
+		st.reject(w, "blocked_path")
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -203,9 +216,11 @@ func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request) {
 		body, err := pol.ReadBody(r.Body, contentLength)
 		if err != nil {
 			if errors.Is(err, bodypolicy.ErrBodyTooLarge) {
+				st.reject(w, "body_too_large")
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 				return
 			}
+			st.reject(w, "body_read_failed")
 			http.Error(w, "failed to read request body", http.StatusBadRequest)
 			return
 		}
@@ -216,9 +231,11 @@ func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request) {
 				// Conservative default: forward the original bytes
 				// unmodified rather than reject a functioning client.
 			case errors.Is(err, bodypolicy.ErrBodyTooLarge):
+				st.reject(w, "body_too_large")
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 				return
 			default:
+				st.reject(w, "body_process_failed")
 				http.Error(w, "failed to process request body", http.StatusInternalServerError)
 				return
 			}
@@ -240,6 +257,7 @@ func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request) {
 	// (stripped) headers so client-supplied trace ids are honored, echo it
 	// on the response, and inject it upstream.
 	traceID := headersProc.ResolveTraceID(r.Header)
+	st.setTraceID(traceID)
 	headersProc.ResponsePhase(w.Header(), traceID)
 
 	// 7. Inject trusted headers into a CLONE of the stripped request
@@ -263,15 +281,18 @@ func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request) {
 }
 
 // mappingError maps a mapping.Resolve error to its HTTP status.
-func (s *Server) mappingError(w http.ResponseWriter, err error) {
+func (s *Server) mappingError(w http.ResponseWriter, st *pipelineState, err error) {
 	switch {
 	case errors.Is(err, mapping.ErrUserIDMissing):
-		s.authFailure(w, obs.ReasonOther, err)
+		s.authFailure(w, st, obs.ReasonOther, err)
 	case errors.Is(err, mapping.ErrProjectMissing):
+		st.reject(w, "project_id_missing")
 		http.Error(w, "project id missing", http.StatusBadRequest)
 	case errors.Is(err, mapping.ErrProjectForbidden):
+		st.reject(w, "project_forbidden")
 		http.Error(w, "project not allowed for org", http.StatusForbidden)
 	default:
+		st.reject(w, "mapping_failed")
 		http.Error(w, "identity resolution failed", http.StatusInternalServerError)
 	}
 }
@@ -310,10 +331,11 @@ func bearerToken(r *http.Request) (string, error) {
 }
 
 // authFailure writes the FR-1 401 response and records the failure reason.
-func (s *Server) authFailure(w http.ResponseWriter, reason string, err error) {
+func (s *Server) authFailure(w http.ResponseWriter, st *pipelineState, reason string, err error) {
 	if s.metrics != nil {
 		s.metrics.AuthFailure(reason)
 	}
+	st.reject(w, "auth_failed")
 	s.logger.Debug("authentication failed", "reason", reason, "error", err.Error())
 	w.Header().Set("WWW-Authenticate", `Bearer realm="litellm-oidc"`)
 	http.Error(w, "unauthorized", http.StatusUnauthorized)
