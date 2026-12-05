@@ -44,6 +44,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/rafaelkallis/litellm-oidc/internal/bodypolicy"
 	"github.com/rafaelkallis/litellm-oidc/internal/headers"
@@ -77,7 +78,11 @@ type Options struct {
 
 // Server is the fully wired companion HTTP handler. Build it with New.
 type Server struct {
-	cfg     *RuntimeConfig
+	// cfg is the current RuntimeConfig snapshot. It is read by every
+	// request handler and replaced by SetConfig from the reload goroutine,
+	// so it is an atomic.Pointer: concurrent reload + traffic must be
+	// race-free, and each request must observe a consistent snapshot.
+	cfg     atomic.Pointer[RuntimeConfig]
 	opts    Options
 	logger  *slog.Logger
 	proxy   Proxy
@@ -127,7 +132,8 @@ func New(cfg *RuntimeConfig, p Proxy, metrics Metrics, opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	s := &Server{cfg: cfg, opts: opts, logger: opts.Logger, proxy: p, metrics: metrics}
+	s := &Server{opts: opts, logger: opts.Logger, proxy: p, metrics: metrics}
+	s.cfg.Store(cfg)
 	mux := http.NewServeMux()
 	if opts.MetricsPath != "" {
 		if h, ok := metrics.(interface{ Handler() http.Handler }); ok {
@@ -142,7 +148,7 @@ func New(cfg *RuntimeConfig, p Proxy, metrics Metrics, opts Options) *Server {
 // SetConfig swaps in a reloaded configuration snapshot atomically. Requests
 // already in flight keep the snapshot they started with.
 func (s *Server) SetConfig(cfg *RuntimeConfig) {
-	s.cfg = cfg
+	s.cfg.Store(cfg)
 }
 
 // Handler returns the root HTTP handler (observability middleware wraps it).
@@ -163,7 +169,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // access-log wrapper (logPipeline) supplies st — nil only for health and
 // metrics paths, which skip the pipeline steps below entirely.
 func (s *Server) servePipeline(w http.ResponseWriter, r *http.Request, st *pipelineState) {
-	cfg := s.cfg
+	cfg := s.cfg.Load()
 
 	// Method allow-list before anything expensive (TC-ROUTE-04).
 	if !AllowedMethods[r.Method] {

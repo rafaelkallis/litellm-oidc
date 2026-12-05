@@ -23,7 +23,8 @@ func (s *Server) serveHealth(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		ready := s.cfg != nil && s.cfg.Validator != nil && s.cfg.Validator.Ready()
+		cfg := s.cfg.Load()
+		ready := cfg != nil && cfg.Validator != nil && cfg.Validator.Ready()
 		w.Header().Set("Content-Type", "application/json")
 		if ready {
 			_, _ = w.Write([]byte(`{"status":"ready"}`))
