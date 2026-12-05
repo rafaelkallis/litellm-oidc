@@ -1,0 +1,85 @@
+# Example configuration for litellm-oidc-companion.
+# Mirrors the reference schema in specification.md section 5.
+#
+# Every value can be overridden by an environment variable named
+# LITELLM_OIDC_<SECTION>_<FIELD> (uppercase, e.g. LITELLM_OIDC_LITELLM_BASE_URL).
+# Empty environment variables are treated as unset.
+
+server:
+  listen_addr: ":8080"
+  read_header_timeout: "5s"
+  stream_response_timeout: "300s"
+  max_header_bytes: 32768
+
+oidc:
+  issuer_url: "https://auth.example.com"
+  jwks_url: "https://auth.example.com/.well-known/jwks.json"
+  audiences: ["litellm-gateway"]
+  jwks_refresh_interval: "15m"
+  jwks_min_refresh_cooldown: "10s"
+
+litellm:
+  base_url: "http://litellm.ai-stack.svc.cluster.local:4000"
+  # Name of the environment variable holding the LiteLLM service API key.
+  # The companion reads it at load time; if it is unset (and no inline value
+  # is provided) startup fails with a generic error. Never put the actual
+  # key in this file -- use a Kubernetes Secret -> env var instead.
+  service_api_key_env: "LITELLM_SERVICE_API_KEY"
+  blocked_path_prefixes:
+    - "/ui"
+    - "/key/"
+    - "/user/"
+    - "/team/"
+    - "/organization/"
+    - "/global/"
+    - "/spend/"
+    - "/config/"
+
+mapping:
+  user_id_claim: "sub"
+  email_claim: "email"
+  client_id_claims: ["azp", "client_id", "client"]
+  default_client_id: "unknown-client"
+  org_id_claim: "org_id"
+  default_org_id: "default-org"
+  team_id_claim: "teams"        # if array, picks first matching or mapped team
+  default_team_id: "default-team"
+  project_header: "x-project-id"
+  default_project_id: "default-project"
+  missing_project_policy: "default" # "default" | "reject"
+  allowed_projects_by_org: {}       # optional map[org_id][]project_id
+
+headers:
+  strip_prefixes: ["x-litellm-"]
+  end_user_id_header: "x-litellm-end-user-id"
+  metadata_header: "x-litellm-spend-logs-metadata"
+  tags_header: "x-litellm-tags"
+  trace_id_header: "x-litellm-trace-id"
+  tag_format:
+    - "org:{org_id}"
+    - "team:{team_id}"
+    - "project:{project_id}"
+    - "client:{client_id}"
+
+body_policy:
+  enabled: true
+  max_json_body_bytes: 4194304
+  tags_mode: "merge_allowlisted" # "ignore" | "strip" | "merge_allowlisted" | "overwrite"
+  allowed_client_tags_prefix: "" # e.g., "custom:" if allowing safe client tags
+
+observability:
+  log_level: "info"
+  metrics_path: "/metrics"
+  healthz_path: "/healthz"
+  readyz_path: "/readyz"
+
+# ----------------------------------------------------------------------------
+# Secrets (do NOT commit real values; provide via environment variables):
+#
+#   LITELLM_SERVICE_API_KEY   LiteLLM virtual/service key injected as the
+#                             upstream Authorization header.
+#
+# Optional inline alternative (not recommended for production):
+#   litellm:
+#     service_api_key: "<inline value -- dev/testing only>"
+# ----------------------------------------------------------------------------
