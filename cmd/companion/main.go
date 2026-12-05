@@ -18,6 +18,7 @@ import (
 	"github.com/rafaelkallis/litellm-oidc/internal/bodypolicy"
 	"github.com/rafaelkallis/litellm-oidc/internal/config"
 	"github.com/rafaelkallis/litellm-oidc/internal/headers"
+	"github.com/rafaelkallis/litellm-oidc/internal/mapping"
 	"github.com/rafaelkallis/litellm-oidc/internal/obs"
 	"github.com/rafaelkallis/litellm-oidc/internal/oidc"
 	"github.com/rafaelkallis/litellm-oidc/internal/proxy"
