@@ -38,6 +38,9 @@ type harness struct {
 	cfgPath    string
 	server     *server.Server
 	serviceKey string
+	// logs captures everything the pipeline's slog logger emits,
+	// including the per-request access-log lines (TC-OBS-01).
+	logs *testutil.LogCapture
 }
 
 const (
@@ -85,11 +88,14 @@ func newHarness(t *testing.T, mutate func(yaml string) string) *harness {
 	}
 
 	rc := buildRuntimeConfig(cfg, h.validator)
+	h.logs = testutil.NewLogCapture()
+	pipeLogger := slog.New(h.logs.NewJSONHandler(slog.LevelDebug))
 	h.server = server.New(rc, fwd, h.o, server.Options{
 		BlockedPathPrefixes: cfg.LiteLLM.BlockedPathPrefixes,
 		HealthzPath:         cfg.Observability.HealthzPath,
 		ReadyzPath:          cfg.Observability.ReadyzPath,
 		MetricsPath:         cfg.Observability.MetricsPath,
+		Logger:              pipeLogger,
 	})
 	h.srv = httptest.NewServer(h.o.Middleware(h.server))
 	t.Cleanup(h.srv.Close)
@@ -248,4 +254,38 @@ func buildRuntimeConfig(c *config.Config, validator *oidc.Validator) *server.Run
 // HTTP responses and metrics, not log output).
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewJSONHandler(io.Discard, nil))
+}
+
+// accessEntries returns the access lines (msg == "access") captured so far.
+// The access entry is emitted at request end, which for a fully-buffered
+// response can land after the client has already read the last body byte,
+// so tests must not assert on it synchronously — use waitForAccessLines.
+func (h *harness) accessEntries() []testutil.LogEntry {
+	h.t.Helper()
+	var access []testutil.LogEntry
+	for _, e := range h.logs.MustEntries(h.t) {
+		if msg, _ := e.Field("msg"); msg == "access" {
+			access = append(access, e)
+		}
+	}
+	return access
+}
+
+// waitForAccessLines polls the log capture until at least n access lines
+// have appeared (or fails after 2s). See accessEntries for why the line can
+// lag the client-visible response.
+func (h *harness) waitForAccessLines(n int) []testutil.LogEntry {
+	h.t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		access := h.accessEntries()
+		if len(access) >= n {
+			return access
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("only %d access lines after 2s, want >= %d (all entries: %v)",
+				len(access), n, h.logs.MustEntries(h.t))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
