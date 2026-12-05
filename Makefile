@@ -1,8 +1,8 @@
-# litellm-oidc-companion build tooling
+# litellm-oidc build tooling
 
 GO ?= go
-BINARY := litellm-oidc-companion
-DOCKER_IMAGE := litellm-oidc-companion
+BINARY := litellm-oidc
+DOCKER_IMAGE := litellm-oidc
 GOLANG_DOCKER_IMAGE := golang:1.26-alpine
 GOLANGCI_LINT_VERSION := v2.1.6
 

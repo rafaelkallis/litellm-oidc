@@ -1,4 +1,4 @@
-// Package config defines the configuration schema for litellm-oidc-companion,
+// Package config defines the configuration schema for litellm-oidc,
 // loads it from YAML with environment-variable overrides, applies defaults,
 // validates it, and supports reload on SIGHUP.
 //

@@ -1,4 +1,4 @@
-# Example configuration for litellm-oidc-companion.
+# Example configuration for litellm-oidc.
 # Mirrors the reference schema in specification.md section 5.
 #
 # Every value can be overridden by an environment variable named

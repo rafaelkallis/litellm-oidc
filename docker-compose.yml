@@ -1,9 +1,9 @@
-# Production-shaped compose stack for litellm-oidc-companion.
+# Production-shaped compose stack for litellm-oidc.
 # Secrets are injected via environment variables, never committed.
 services:
   companion:
     build: .
-    image: litellm-oidc-companion:local
+    image: litellm-oidc:local
     ports:
       - "8080:8080"
     environment:
@@ -13,7 +13,7 @@ services:
     depends_on:
       - litellm-stub
     healthcheck:
-      test: ["CMD", "/litellm-oidc-companion", "-help"]
+      test: ["CMD", "/litellm-oidc", "-help"]
       interval: 30s
       timeout: 3s
       retries: 3

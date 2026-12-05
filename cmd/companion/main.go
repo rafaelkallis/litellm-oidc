@@ -1,4 +1,4 @@
-// Command companion is the entrypoint for litellm-oidc-companion, the OIDC
+// Command companion is the entrypoint for litellm-oidc, the OIDC
 // authenticating reverse proxy in front of LiteLLM Proxy.
 package main
 
@@ -31,7 +31,7 @@ func run() error {
 
 	logger := newLogger(cfg.Observability.LogLevel)
 	slog.SetDefault(logger)
-	logger.Info("litellm-oidc-companion starting",
+	logger.Info("litellm-oidc starting",
 		"listen_addr", cfg.Server.ListenAddr,
 		"litellm_base_url", cfg.LiteLLM.BaseURL,
 		"config_path", *configPath,

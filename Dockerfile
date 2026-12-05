@@ -11,16 +11,16 @@ COPY cmd/ cmd/
 COPY internal/ internal/
 
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" \
-    -o /out/litellm-oidc-companion ./cmd/companion
+    -o /out/litellm-oidc ./cmd/companion
 
 # Runtime: distroless static (nonroot), no shell, no package manager.
 FROM gcr.io/distroless/static-debian12:nonroot
 
-COPY --from=build /out/litellm-oidc-companion /litellm-oidc-companion
+COPY --from=build /out/litellm-oidc /litellm-oidc
 
 # Configuration comes from a mounted ConfigMap; the service key from an env var.
 EXPOSE 8080
 USER nonroot:nonroot
 
-ENTRYPOINT ["/litellm-oidc-companion"]
+ENTRYPOINT ["/litellm-oidc"]
 CMD ["-config", "/etc/litellm-oidc/config.yaml"]

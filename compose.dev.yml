@@ -3,7 +3,7 @@
 services:
   companion:
     build: .
-    image: litellm-oidc-companion:dev
+    image: litellm-oidc:dev
     ports:
       - "8080:8080"
     environment:

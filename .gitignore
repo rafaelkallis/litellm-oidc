@@ -1,25 +1,22 @@
 # Binaries (root-level build outputs)
 /bin/
 /dist/
+/litellm-oidc
 /companion
-/litellm-oidc-companion
 
 # Test artifacts
 *.test
 *.out
 coverage.txt
 coverage.html
-
 # Go workspace / vendor
 vendor/
 go.work
 go.work.sum
-
 # IDE / editor
 .idea/
 .vscode/
 *.swp
-
 # Local config with secrets
 config.yaml
 config.local.yaml
