@@ -34,6 +34,22 @@ import (
 // zero. It bounds only the wait for upstream response headers.
 const DefaultStreamResponseTimeout = 300 * time.Second
 
+// Upstream connection-pool tuning (TC-NFR-01). http.DefaultTransport's
+// MaxIdleConnsPerHost of 2 is far too small for a reverse proxy: under load
+// every concurrent request beyond two pays a fresh TCP connect + teardown
+// (measured 718 TIME_WAIT sockets to the upstream in one 8-worker run).
+const (
+	// maxIdleConns caps the total idle connection pool across all hosts.
+	maxIdleConns = 200
+	// maxIdleConnsPerHost keeps the whole steady-state request rate on a
+	// small set of warm keep-alive connections to the (single) upstream.
+	maxIdleConnsPerHost = 100
+	// idleConnTimeout closes idle pooled connections eventually so half-open
+	// connections behind NAT/LBs do not accumulate forever. The companion
+	// talks to one upstream host; 90s is the classic reverse-proxy value.
+	idleConnTimeout = 90 * time.Second
+)
+
 // Options configures a Proxy.
 type Options struct {
 	// BaseURL is the litellm.base_url root; request paths and query
@@ -69,6 +85,16 @@ func New(opts Options) (*Proxy, error) {
 		timeout = DefaultStreamResponseTimeout
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Connection pooling: without this, under load every request beyond two
+	// concurrent ones to the same upstream opens a fresh TCP connection and
+	// tears it down again (TIME_WAIT storm, TCP+TLS handshake latency on the
+	// hot path). All timeouts below are inherited from DefaultTransport
+	// (DialContext's 30s, TLSHandshakeTimeout 10s, ExpectContinueTimeout 1s)
+	// and are NOT weakened; only the pool sizing differs (see the consts
+	// above). ResponseHeaderTimeout is set explicitly further down.
+	transport.MaxIdleConns = maxIdleConns
+	transport.MaxIdleConnsPerHost = maxIdleConnsPerHost
+	transport.IdleConnTimeout = idleConnTimeout
 	// Stall detection: if the upstream accepts the connection but never
 	// produces response headers, give up after the configured timeout and
 	// return 504 instead of hanging the client forever (TC-ROUTE-06).
@@ -127,6 +153,23 @@ func removeHopHeaders(h http.Header) {
 // phase when applicable, streamed otherwise) with r.ContentLength honored
 // exactly, so a mutated JSON body carries an accurate Content-Length
 // (TC-BODY-05).
+//
+// Response-body ownership and connection reuse: Forward takes ownership of
+// resp.Body and always closes it (defer), after copyBody has drained it to
+// EOF. Draining to EOF before Close is what makes the transport put the
+// underlying TCP connection back into its idle pool; closing early, or
+// abandoning a body unread, forces the transport to discard (or, for
+// unbounded bodies, would leak) the connection. Consequences:
+//
+//   - Fully-consumed JSON/chunked responses ARE pooled and reused (TC-NFR-01).
+//   - Long-lived SSE streams are inherently NOT reusable — the connection is
+//     busy until the stream ends, which is expected; once the stream ends the
+//     body is at EOF and the connection returns to the pool.
+//   - When the CLIENT disconnects mid-stream (copyBody write error), we stop
+//     reading on purpose: the inbound request context is canceled, which
+//     tears the upstream connection down instead of pooling it (TC-ROUTE-05).
+//     Draining an unbounded LLM generation just to salvage one socket would
+//     keep burning upstream tokens after the client is gone.
 func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request) {
 	outReq, err := p.buildOutbound(r)
 	if err != nil {
@@ -219,8 +262,12 @@ func joinPath(a, b string) string {
 
 // copyBody streams the upstream body to the client, flushing after every
 // read so SSE events and chunked data arrive incrementally (TC-ROUTE-02).
-// A write error means the client is gone: stop reading, let the request
-// context cancellation tear the upstream connection down (TC-ROUTE-05).
+// It drains the body to EOF: reaching EOF lets the transport return the
+// connection to its idle pool for reuse (TC-NFR-01); the caller closes the
+// body afterward. A write error means the client is gone: stop reading on
+// purpose — the request context cancellation tears the upstream connection
+// down rather than returning it to the pool (TC-ROUTE-05); draining an
+// unbounded LLM generation to salvage one socket is not worth it.
 func (p *Proxy) copyBody(w http.ResponseWriter, body io.Reader) {
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
