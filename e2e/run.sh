@@ -15,8 +15,10 @@
 #      companion), report percentiles + companion RSS, assert budgets.
 #   5. Tear down. Artifacts land in e2e/report/ (gitignored).
 #
-# Usage: bash e2e/run.sh [--keep]
-#   --keep  leave the compose stack running after the run (default: down).
+# Usage: bash e2e/run.sh [--keep] [--skip-loadgen]
+#   --keep         leave the compose stack running after the run (default: down).
+#   --skip-loadgen skip stage 4 (TC-NFR-01 160-RPS load budget); used by CI
+#                  pull_request runs to keep the e2e job bounded (~10 min).
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,7 +26,14 @@ E2E_DIR="$REPO_ROOT/e2e"
 REPORT_DIR="$E2E_DIR/report"
 COMPOSE="docker compose -f $E2E_DIR/docker-compose.e2e.yml"
 KEEP=0
-[[ "${1:-}" == "--keep" ]] && KEEP=1
+SKIP_LOADGEN=0
+for arg in "$@"; do
+  case "$arg" in
+    --keep) KEEP=1 ;;
+    --skip-loadgen) SKIP_LOADGEN=1 ;;
+    *) echo "unknown flag: $arg (supported: --keep, --skip-loadgen)"; exit 2 ;;
+  esac
+done
 
 # Service key shared between the companion env and the sweep assertions.
 SERVICE_KEY="e2e-service-key-secret"
@@ -271,6 +280,13 @@ fi
 
 section "Stage 4: TC-NFR-01 performance budget check"
 
+# --skip-loadgen (CI pull_request runs): skip the timed load runs but keep
+# everything before and after. The stage body below deliberately stays at
+# top-level indentation: the budget report is a quoted heredoc fed to
+# python3, which would reject uniformly re-indented code.
+if [[ "$SKIP_LOADGEN" == "1" ]]; then
+  echo "-- skipping loadgen stage (--skip-loadgen) --"
+else
 LOAD_ARGS=(--rps 160 --workers 8 --duration 25s --warmup 3s)
 echo "load: ${LOAD_ARGS[*]} (fast JSON endpoint, token-authenticated)"
 
@@ -361,6 +377,7 @@ if comp.get("p99") is not None and base.get("p99") is not None:
 if rss_mib is not None:
     print(f"BUDGET rss<30MiB        : {'PASS' if rss_mib < 30 else 'FAIL'} ({rss_mib:.2f} MiB)")
 PYEOF
+fi # --skip-loadgen
 
 # ---------------------------------------------------------------- teardown --
 
