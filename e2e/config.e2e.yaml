@@ -12,11 +12,12 @@ oidc:
   issuer_url: "http://mockoidc:9091"
   jwks_url: "http://mockoidc:9091/jwks.json"
   audiences: ["litellm-gateway"]
-  # Short refresh interval so the e2e run's mockoidc stop/start (stage 3)
-  # is recovered by the background refresh loop within seconds instead of
-  # the production default 15m (upstream cache-recovery is tracked
-  # separately; see the run.sh note on this).
-  jwks_refresh_interval: "5s"
+  # Production-default refresh interval. The earlier 5s override (a
+  # workaround for the e2e run's mockoidc stop/start in stage 3) was
+  # removed: the cache-recovery fix in internal/oidc/cache.go now recovers
+  # the key cache after an issuer outage, so no e2e-specific override is
+  # needed.
+  jwks_refresh_interval: "15m"
   jwks_min_refresh_cooldown: "10s"
 
 litellm:
