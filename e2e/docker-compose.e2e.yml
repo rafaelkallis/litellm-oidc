@@ -62,6 +62,10 @@ services:
   # The real LiteLLM upstream. Only used by the upstream-tracking header
   # probe and the new-pin e2e run (profiles keep it out of the default
   # `compose up`); the default companion stack targets mocklitellm.
+  # Started WITHOUT a model config: the probe asserts contract-level
+  # behavior (auth accepted, route present, 4xx-vs-5xx shape), not an LLM
+  # call, so no upstream provider keys are needed. The probe reads the
+  # status split; see e2e/hdrprobe/header-probe.sh.
   litellm:
     image: *litellm-image
     profiles: ["upstream"]

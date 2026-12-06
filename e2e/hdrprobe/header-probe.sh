@@ -32,6 +32,10 @@ MOCKOIDC_HOST="${MOCKOIDC_HOST:-http://127.0.0.1:19091}"
 MOCKLITELLM_HOST="${MOCKLITELLM_HOST:-http://127.0.0.1:19092}"
 LITELLM_HOST="${LITELLM_HOST:-http://127.0.0.1:19093}"
 LITELLM_KEY="${LITELLM_KEY:-sk-e2e-upstream}"
+# The real litellm service in the e2e compose stack is started with a
+# minimal config that registers a single model under this name; the probe
+# only needs A model the upstream accepts (see docs/upstream-tracking.md).
+LITELLM_MODEL="${LITELLM_MODEL:-baseline-dummy}"
 
 PASS=0
 FAIL=0
@@ -70,21 +74,20 @@ if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
   exit 1
 fi
 
-CHAT_BODY='{"model":"gpt-4o","messages":[{"role":"user","content":"hdrprobe"}]}'
+CHAT_BODY="{\"model\":\"$LITELLM_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"hdrprobe\"}]}"
 
 # --- probe table ----------------------------------------------------------
-# Each row: label | trusted header name | trusted value | untrusted value
+# Each row: label | client header (lowercase, as we send it) | recorded
+# header key (Go canonical form, as mocklitellm stores it) | value kind
 # For every row we send TWO requests through the companion:
 #   1. clean: the companion mints the trusted value; upstream must see it.
 #   2. spoofed: the client also sends the header with an untrusted value;
 #      upstream must NOT see the untrusted value (companion strips, then
 #      re-adds its own).
-# Headers not minted by the companion (trace-id passthrough) are checked
-# separately below.
 TABLE=(
-  "end-user-id|x-litellm-end-user-id|$SUB|spoofed-eu"
-  "spend-logs-metadata|x-litellm-spend-logs-metadata|JSON|spoofed"
-  "tags|x-litellm-tags|FORMAT|evil-tag"
+  "end-user-id|x-litellm-end-user-id|X-Litellm-End-User-Id|sub"
+  "spend-logs-metadata|x-litellm-spend-logs-metadata|X-Litellm-Spend-Logs-Metadata|json"
+  "tags|x-litellm-tags|X-Litellm-Tags|tags"
 )
 
 echo "== header-contract probe: companion -> real litellm upstream =="
@@ -97,22 +100,21 @@ echo "== header-contract probe: companion -> real litellm upstream =="
 inspect_first() { curl -s "$MOCKLITELLM_HOST/_inspect?n=1" | jq -r "$1"; }
 
 for row in "${TABLE[@]}"; do
-  IFS='|' read -r label hdr trusted untrusted <<<"$row"
-  : "$trusted"
+  IFS='|' read -r label hdr recorded kind <<<"$row"
 
   # 1. clean request
   curl -s -X POST "$MOCKLITELLM_HOST/_reset" -o /dev/null
   curl -s -o /dev/null -X POST "$COMPANION/v1/chat/completions" \
     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
     -H "x-project-id: $PROJECT" -d "$CHAT_BODY"
-  CLEAN_VAL="$(inspect_first ".requests[0].headers[\"${hdr^^}\"][0] // \"\"")"
-  case "$label" in
-    end-user-id)
+  CLEAN_VAL="$(inspect_first ".requests[0].headers[\"$recorded\"][0] // \"\"")"
+  case "$kind" in
+    sub)
       [[ "$CLEAN_VAL" == "$SUB" ]] \
         && record PASS "$label-minted-reaches-upstream" "value=$CLEAN_VAL" \
         || record FAIL "$label-minted-reaches-upstream" "got=[$CLEAN_VAL] want=[$SUB]"
       ;;
-    spend-logs-metadata)
+    json)
       if echo "$CLEAN_VAL" | jq -e --arg org "$ORG" --arg team "$TEAM" --arg sub "$SUB" \
         '.org_id == $org and .team_id == $team and .auth_sub == $sub' >/dev/null 2>&1; then
         record PASS "$label-minted-reaches-upstream"
@@ -129,13 +131,14 @@ for row in "${TABLE[@]}"; do
   esac
 
   # 2. spoofed request: client-supplied header must not reach upstream.
+  UNTRUSTED="spoofed-$label-$RANDOM"
   curl -s -X POST "$MOCKLITELLM_HOST/_reset" -o /dev/null
   curl -s -o /dev/null -X POST "$COMPANION/v1/chat/completions" \
     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-    -H "x-project-id: $PROJECT" -H "$hdr: $untrusted" -d "$CHAT_BODY"
-  SPOOF_VAL="$(inspect_first ".requests[0].headers[\"${hdr^^}\"][0] // \"\"")"
-  if [[ "$SPOOF_VAL" != "$untrusted" ]]; then
-    record PASS "$label-spoof-stripped" "upstream saw [$SPOOF_VAL], untrusted was [$untrusted]"
+    -H "x-project-id: $PROJECT" -H "$hdr: $UNTRUSTED" -d "$CHAT_BODY"
+  SPOOF_VAL="$(inspect_first ".requests[0].headers[\"$recorded\"][0] // \"\"")"
+  if [[ "$SPOOF_VAL" != "$UNTRUSTED" ]]; then
+    record PASS "$label-spoof-stripped" "upstream saw [$SPOOF_VAL], untrusted was [$UNTRUSTED]"
   else
     record FAIL "$label-spoof-stripped" "untrusted value leaked to upstream"
   fi
@@ -163,17 +166,24 @@ CUST_UP="$(inspect_first '.requests[0].headers["X-Litellm-Customer-Id"][0] // ""
   && record PASS "customer-id-spoof-stripped" "upstream saw [$CUST_UP]" \
   || record FAIL "customer-id-spoof-stripped" "untrusted value leaked to upstream"
 
-# Real upstream reachable + authed request accepted (catches contract
-# breaks the mock cannot see: new required headers, changed auth scheme,
-# removed routes on the candidate version).
+# Real upstream contract probe. The compose litellm service runs without
+# model config (no provider keys in CI), so a 400 "invalid model" IS the
+# success signal: it proves auth was accepted and /v1/chat/completions
+# exists. A wrong key must yield 401 (auth scheme intact); the route must
+# exist (not 404). Anything 5xx or connection-level is a contract break.
 LIT_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$LITELLM_HOST/v1/chat/completions" \
   -H "Authorization: Bearer $LITELLM_KEY" -H "Content-Type: application/json" -d "$CHAT_BODY")"
 case "$LIT_STATUS" in
-  200) record PASS "real-upstream-200" "status=$LIT_STATUS" ;;
-  401|403) record FAIL "real-upstream-200" "status=$LIT_STATUS (auth contract changed?)" ;;
-  404) record FAIL "real-upstream-200" "status=404 (/v1/chat/completions removed upstream?)" ;;
-  *) record FAIL "real-upstream-200" "status=$LIT_STATUS (upstream unreachable or erroring)" ;;
+  200|400) record PASS "real-upstream-auth-and-route" "status=$LIT_STATUS (400 = known-good: no model configured)" ;;
+  401|403) record FAIL "real-upstream-auth-and-route" "status=$LIT_STATUS (auth contract changed?)" ;;
+  404) record FAIL "real-upstream-auth-and-route" "status=404 (/v1/chat/completions removed upstream?)" ;;
+  *) record FAIL "real-upstream-auth-and-route" "status=$LIT_STATUS (upstream unreachable or erroring)" ;;
 esac
+UNAUTH_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$LITELLM_HOST/v1/chat/completions" \
+  -H "Authorization: Bearer wrong-key" -H "Content-Type: application/json" -d "$CHAT_BODY")"
+[[ "$UNAUTH_STATUS" == "401" ]] \
+  && record PASS "real-upstream-unauth-401" "status=$UNAUTH_STATUS" \
+  || record FAIL "real-upstream-unauth-401" "status=$UNAUTH_STATUS (want 401)"
 
 echo
 echo "hdrprobe summary: PASS=$PASS FAIL=$FAIL"
