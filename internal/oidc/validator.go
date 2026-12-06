@@ -212,9 +212,14 @@ func (p *claimsPayload) validateAudience(v *Validator) error {
 }
 
 // verifySignature checks the JWS signature against the cached key for the
-// token's kid, triggering an on-demand JWKS refresh when the kid is unknown
-// (singleflight + cooldown guarded). An unknown kid that stays unknown
-// after the refresh is an invalid signature.
+// token's kid, triggering an on-demand JWKS refresh (singleflight +
+// cooldown guarded) when the kid is unknown OR when the kid is cached but
+// the signature fails — the latter means the issuer re-provisioned or
+// rotated its key while keeping the kid, so the cached copy is stale
+// (reproduced by the e2e issuer stop/start flight: deterministic kid,
+// regenerated key). Time-claim and signature failures on tokens whose kid
+// is absent are the same invalid-signature outcome; an unknown kid that
+// stays unknown after the refresh is too.
 func (v *Validator) verifySignature(token, sigSegment, kid string) error {
 	if !v.cache.Ready() {
 		return ErrNotReady
@@ -235,7 +240,21 @@ func (v *Validator) verifySignature(token, sigSegment, kid string) error {
 	}
 	digest := sha256.Sum256([]byte(token[:len(token)-len(sigSegment)-1]))
 	if err := rsa.VerifyPKCS1v15(key.PublicKey, crypto.SHA256, digest[:], sig); err != nil {
-		return ErrInvalidSignature
+		// The kid is cached but the signature does not verify against it:
+		// the cached key may be stale (issuer restarted with regenerated
+		// key material under the same kid, or rotated keeping the kid).
+		// Force one cooldown-guarded refresh and retry against the fresh
+		// key set; if it still fails, the token is simply invalid.
+		if _, rerr := v.cache.refreshOnDemand(); rerr != nil {
+			return ErrInvalidSignature
+		}
+		fresh, ok := v.cache.lookup(kid)
+		if !ok {
+			return fmt.Errorf("%w: unknown kid", ErrInvalidSignature)
+		}
+		if err := rsa.VerifyPKCS1v15(fresh.PublicKey, crypto.SHA256, digest[:], sig); err != nil {
+			return ErrInvalidSignature
+		}
 	}
 	return nil
 }

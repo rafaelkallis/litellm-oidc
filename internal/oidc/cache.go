@@ -28,12 +28,15 @@ type keyCache struct {
 	keys  map[string]*Key
 	ready bool
 
-	// lastRefresh is the completion time of the last successful refresh.
-	// Guarded by refreshMu; it is written only while holding refreshMu, and
-	// read under refreshMu (cooldown checks) — never touched from the fast
-	// key-lookup path, which only takes mu.RLock.
+	// lastAttempt is the completion time of the last refresh attempt,
+	// successful or not. The cooldown measures time between ATTEMPTS, so a
+	// failed fetch also arms the storm guard (an issuer outage must not turn
+	// every rejected request into a JWKS fetch). Guarded by refreshMu; it is
+	// written only while holding refreshMu, and read under refreshMu
+	// (cooldown checks) — never touched from the fast key-lookup path, which
+	// only takes mu.RLock.
 	refreshMu   sync.Mutex
-	lastRefresh time.Time
+	lastAttempt time.Time
 
 	ctx context.Context
 
@@ -62,35 +65,66 @@ func newKeyCache(ctx context.Context, fetcher *jwksFetcher, o Options, logger *s
 	return c
 }
 
+// failureRetryDelay is how soon a FAILED refresh is retried (bounded by the
+// configured refresh interval): without it, an issuer outage that outlasts a
+// fetch would delay recovery by a full JWKSRefreshInterval (15m in
+// production) — the companion would reject valid tokens for minutes after
+// the issuer comes back.
+const failureRetryDelay = 5 * time.Second
+
 // initialLoad performs the first JWKS fetch. Until it succeeds the cache is
-// not Ready.
+// not Ready. A failed first load is retried promptly (at failureRetryDelay,
+// bounded by the refresh interval) so the cache becomes Ready shortly after
+// the issuer returns, not at the next periodic tick.
 func (c *keyCache) initialLoad(ctx context.Context) {
-	c.refresh(ctx, false)
+	for {
+		_, err := c.refresh(ctx, false)
+		if err == nil {
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(min(c.refreshInterval, failureRetryDelay)):
+		}
+	}
 }
 
 // refreshLoop refreshes periodically until ctx is done. Failures are logged
-// and retried on the next tick; they never wipe cached keys.
+// and never wipe cached keys; a failed tick is followed by a short retry
+// (failureRetryDelay, bounded by the refresh interval) so recovery from an
+// issuer outage is not hostage to the full refresh interval.
 func (c *keyCache) refreshLoop(ctx context.Context) {
-	ticker := time.NewTicker(c.refreshInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(c.refreshInterval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			c.stopOnce.Do(func() { close(c.done) })
 			return
-		case <-ticker.C:
-			c.refresh(ctx, false)
+		case <-timer.C:
+			_, err := c.refresh(ctx, false)
+			delay := c.refreshInterval
+			if err != nil {
+				delay = min(c.refreshInterval, failureRetryDelay)
+			}
+			timer.Reset(delay)
 		}
 	}
 }
 
 // refresh fetches the current key set and installs it on success. When
-// enforceCooldown is true the fetch is skipped if a successful refresh
-// happened within the last minCooldown (refresh-storm guard, TC-AUTH-11).
-// It returns the fresh keys on success, or nil plus the error.
+// enforceCooldown is true the fetch is skipped if any refresh attempt
+// (successful or failed) happened within the last minCooldown — the storm
+// guard covers failures too, so an unreachable issuer does not turn every
+// rejected request into a fetch attempt (TC-AUTH-11). It returns the fresh
+// keys on success, or nil plus the error.
 func (c *keyCache) refresh(ctx context.Context, enforceCooldown bool) (map[string]*Key, error) {
 	c.refreshMu.Lock()
-	if enforceCooldown && !c.lastRefresh.IsZero() && time.Since(c.lastRefresh) < c.minCooldown {
+	if enforceCooldown && !c.lastAttempt.IsZero() && time.Since(c.lastAttempt) < c.minCooldown {
 		c.refreshMu.Unlock()
 		return nil, errCooldown
 	}
@@ -99,9 +133,7 @@ func (c *keyCache) refresh(ctx context.Context, enforceCooldown bool) (map[strin
 	keys, err := c.fetcher.fetch(ctx)
 
 	c.refreshMu.Lock()
-	if err == nil {
-		c.lastRefresh = time.Now()
-	}
+	c.lastAttempt = time.Now()
 	c.refreshMu.Unlock()
 
 	if err != nil {
