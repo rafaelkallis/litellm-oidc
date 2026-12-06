@@ -70,7 +70,27 @@ func newKeyCache(ctx context.Context, fetcher *jwksFetcher, o Options, logger *s
 // fetch would delay recovery by a full JWKSRefreshInterval (15m in
 // production) — the companion would reject valid tokens for minutes after
 // the issuer comes back.
-const failureRetryDelay = 5 * time.Second
+//
+// A variable (not a const) only so tests can shrink it; production code
+// must not write it.
+var failureRetryDelay = 5 * time.Second
+
+// staleRetryThreshold is how long after the last refresh attempt a
+// signature failure against a CACHED kid may waive the on-demand cooldown.
+// A failed verification against a key that IS in the cache is itself
+// evidence that the cached key is stale (the issuer re-provisioned or
+// rotated its key while keeping the kid — the deterministic-kid container
+// restart case), so one more attempt is justified even inside the cooldown
+// — but only if no refresh was attempted within the threshold: a just-made
+// attempt (successful or failed) has already re-armed lastAttempt, and the
+// failed attempt in particular must not be instantly repeated against a
+// struggling issuer. Sustained signature failures therefore still fetch at
+// most once per staleRetryThreshold (and otherwise per minCooldown, when
+// that is longer), which keeps the storm guard bounded (TC-AUTH-11).
+//
+// A variable (not a const) only so tests can shrink it; production code
+// must not write it.
+var staleRetryThreshold = 5 * time.Second
 
 // initialLoad performs the first JWKS fetch. Until it succeeds the cache is
 // not Ready. A failed first load is retried promptly (at failureRetryDelay,
@@ -78,7 +98,7 @@ const failureRetryDelay = 5 * time.Second
 // the issuer returns, not at the next periodic tick.
 func (c *keyCache) initialLoad(ctx context.Context) {
 	for {
-		_, err := c.refresh(ctx, false)
+		_, err := c.refresh(ctx, false, false)
 		if err == nil {
 			return
 		}
@@ -106,7 +126,7 @@ func (c *keyCache) refreshLoop(ctx context.Context) {
 			c.stopOnce.Do(func() { close(c.done) })
 			return
 		case <-timer.C:
-			_, err := c.refresh(ctx, false)
+			_, err := c.refresh(ctx, false, false)
 			delay := c.refreshInterval
 			if err != nil {
 				delay = min(c.refreshInterval, failureRetryDelay)
@@ -120,13 +140,29 @@ func (c *keyCache) refreshLoop(ctx context.Context) {
 // enforceCooldown is true the fetch is skipped if any refresh attempt
 // (successful or failed) happened within the last minCooldown — the storm
 // guard covers failures too, so an unreachable issuer does not turn every
-// rejected request into a fetch attempt (TC-AUTH-11). It returns the fresh
+// rejected request into a fetch attempt (TC-AUTH-11). staleEnough relaxes
+// that guard by staleRetryThreshold: set when the caller has positive
+// evidence the cached key is stale (a signature that fails against a cached
+// kid), so a same-kid re-provision right after startup is not blocked until
+// the cooldown that the STARTUP fetch armed elapses. It returns the fresh
 // keys on success, or nil plus the error.
-func (c *keyCache) refresh(ctx context.Context, enforceCooldown bool) (map[string]*Key, error) {
+func (c *keyCache) refresh(ctx context.Context, enforceCooldown, staleEnough bool) (map[string]*Key, error) {
 	c.refreshMu.Lock()
-	if enforceCooldown && !c.lastAttempt.IsZero() && time.Since(c.lastAttempt) < c.minCooldown {
-		c.refreshMu.Unlock()
-		return nil, errCooldown
+	if enforceCooldown && !c.lastAttempt.IsZero() {
+		elapsed := time.Since(c.lastAttempt)
+		allowed := c.minCooldown
+		if staleEnough && staleRetryThreshold < allowed {
+			// The caller proved the cached key is stale: allow one attempt
+			// once no other refresh has happened within
+			// staleRetryThreshold (a just-made attempt re-arms lastAttempt
+			// and keeps guarding a struggling issuer). The waiver only ever
+			// SHORTENS the wait — it never lengthens it beyond minCooldown.
+			allowed = staleRetryThreshold
+		}
+		if elapsed < allowed {
+			c.refreshMu.Unlock()
+			return nil, errCooldown
+		}
 	}
 	c.refreshMu.Unlock()
 
@@ -156,12 +192,14 @@ var errCooldown = errors.New("oidc: jwks refresh cooldown active")
 
 // refreshOnDemand forces a JWKS refresh for an unknown kid, coalescing
 // concurrent callers through singleflight and throttling by the minimum
-// cooldown (TC-AUTH-11). Concurrent callers within one refresh share the
-// result; callers inside the cooldown get the current (stale) key set with
-// no network call.
-func (c *keyCache) refreshOnDemand() (map[string]*Key, error) {
+// cooldown (TC-AUTH-11). staleEnough relaxes the cooldown to
+// staleRetryThreshold for callers with positive evidence that the cached
+// key is stale (a signature failure against a cached kid). Concurrent
+// callers within one refresh share the result; callers inside the (unwaived)
+// cooldown get the current (stale) key set with no network call.
+func (c *keyCache) refreshOnDemand(staleEnough bool) (map[string]*Key, error) {
 	v, err, _ := c.group.Do("jwks", func() (any, error) {
-		keys, err := c.refresh(c.refreshCtx(), true)
+		keys, err := c.refresh(c.refreshCtx(), true, staleEnough)
 		if errors.Is(err, errCooldown) {
 			// Cooldown active: serve the cached set; the caller decides
 			// whether it is usable (it will not be, for the unknown kid —

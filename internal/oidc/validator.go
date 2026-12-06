@@ -217,16 +217,21 @@ func (p *claimsPayload) validateAudience(v *Validator) error {
 // the signature fails — the latter means the issuer re-provisioned or
 // rotated its key while keeping the kid, so the cached copy is stale
 // (reproduced by the e2e issuer stop/start flight: deterministic kid,
-// regenerated key). Time-claim and signature failures on tokens whose kid
-// is absent are the same invalid-signature outcome; an unknown kid that
-// stays unknown after the refresh is too.
+// regenerated key). Because the failed verification is itself the staleness
+// evidence, that refresh may waive the minimum cooldown down to
+// staleRetryThreshold; a refresh attempted even more recently still
+// suppresses it (storm guard, TC-AUTH-11). Time-claim and signature
+// failures on tokens whose kid is absent are the same invalid-signature
+// outcome; an unknown kid that stays unknown after the refresh is too.
 func (v *Validator) verifySignature(token, sigSegment, kid string) error {
 	if !v.cache.Ready() {
 		return ErrNotReady
 	}
 	key, ok := v.cache.lookup(kid)
 	if !ok {
-		if _, err := v.cache.refreshOnDemand(); err != nil {
+		// Unknown kid: no positive staleness evidence beyond the miss
+		// itself, so the plain cooldown applies.
+		if _, err := v.cache.refreshOnDemand(false); err != nil {
 			return ErrInvalidSignature
 		}
 		key, ok = v.cache.lookup(kid)
@@ -243,9 +248,16 @@ func (v *Validator) verifySignature(token, sigSegment, kid string) error {
 		// The kid is cached but the signature does not verify against it:
 		// the cached key may be stale (issuer restarted with regenerated
 		// key material under the same kid, or rotated keeping the kid).
-		// Force one cooldown-guarded refresh and retry against the fresh
-		// key set; if it still fails, the token is simply invalid.
-		if _, rerr := v.cache.refreshOnDemand(); rerr != nil {
+		// The failed verification itself is the staleness evidence, so the
+		// refresh may waive the cooldown down to staleRetryThreshold — this
+		// closes the same-kid re-provision case where the outage is shorter
+		// than the cooldown and the startup fetch armed it (otherwise
+		// recovery would wait out minCooldown or a full refresh interval).
+		// A refresh attempt made within staleRetryThreshold still suppresses
+		// the retry, so the storm guard stays bounded (TC-AUTH-11). Retry
+		// once against the fresh key set; if it still fails, the token is
+		// simply invalid.
+		if _, rerr := v.cache.refreshOnDemand(true); rerr != nil {
 			return ErrInvalidSignature
 		}
 		fresh, ok := v.cache.lookup(kid)
