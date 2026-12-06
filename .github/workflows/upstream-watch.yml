@@ -1,0 +1,299 @@
+# upstream-watch.yml — weekly LiteLLM upstream tracker for litellm-oidc.
+#
+# Detects the latest stable LiteLLM release, diffs its OpenAPI spec against
+# the committed baseline (filtered to the companion's consumed surface),
+# runs the header-contract probe and the functional e2e sweep against the
+# new version, then:
+#   - e2e green + no breaking diff + no action-required release notes
+#     -> opens a PR bumping .openapi-baseline-version,
+#        .openapi-baseline.json and the e2e compose pin. NEVER merges.
+#   - anything else -> opens an issue with the oasdiff report, release
+#     notes excerpt and e2e log link.
+#
+# Design and re-baseline runbook: docs/upstream-tracking.md.
+name: upstream-watch
+
+on:
+  schedule:
+    # Wednesdays 07:00 UTC — after LiteLLM's Tuesday stable releases.
+    - cron: "0 7 * * 3"
+  workflow_dispatch:
+    inputs:
+      litellm_version:
+        description: "Litellm version to test (e.g. 1.113.0). Omit to auto-detect the latest stable."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
+env:
+  # oasdiff version, pinned. Verify the tag exists before bumping:
+  # https://github.com/oasdiff/oasdiff/releases
+  OASDIFF_VERSION: v1.42.0
+  BASELINE_VERSION_FILE: .openapi-baseline-version
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Detect latest stable LiteLLM release
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver="${{ inputs.litellm_version || '' }}"
+          if [[ -n "$ver" ]]; then
+            ver="${ver#v}"
+            # Sanity-check the requested version exists as a stable tag.
+            gh api "repos/BerriAI/litellm/releases/tags/v${ver}" --jq '.prerelease' | grep -q false
+          else
+            # gh api --paginate emits one JSON array PER PAGE, and --jq runs
+            # per page — so max_by there would pick a per-page max. Slurp all
+            # pages into one document and take the global max instead.
+            gh api repos/BerriAI/litellm/releases --paginate > /tmp/releases.json
+            ver="$(jq -s '[.[]
+                     | .[]
+                     | select(.prerelease == false and .draft == false)
+                     | select((.name // "") | test("LTS") | not)
+                     | select(.tag_name | test("^v?1\\.[0-9]+\\.[0-9]+$"))
+                     | .tag_name | ltrimstr("v")]
+                   | max_by(split(".") | map(tonumber))' /tmp/releases.json)"
+          fi
+          committed="$(cat "$BASELINE_VERSION_FILE")"
+          echo "detected=$ver" >> "$GITHUB_OUTPUT"
+          echo "committed=$committed" >> "$GITHUB_OUTPUT"
+          echo "Latest stable: $ver | baseline pin: $committed"
+          if [[ "$ver" == "$committed" ]]; then
+            echo "noop=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::No new LiteLLM stable since $committed — nothing to do."
+          else
+            echo "noop=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: No-op
+        if: steps.detect.outputs.noop == 'true'
+        run: |
+          echo "Latest stable (${{ steps.detect.outputs.detected }}) equals the baseline pin;"
+          echo "no bump needed. Re-run with workflow_dispatch + litellm_version to force a check."
+
+      - name: Fetch spec from the new version
+        if: steps.detect.outputs.noop == 'false'
+        id: spec
+        run: |
+          set -euo pipefail
+          ver="${{ steps.detect.outputs.detected }}"
+          docker run --rm -d --name litellm-specfetch -p 127.0.0.1:4010:4000 \
+            -e LITELLM_MASTER_KEY=sk-specfetch \
+            "ghcr.io/berriai/litellm:${ver}"
+          trap 'docker rm -f litellm-specfetch >/dev/null 2>&1 || true' EXIT
+          code=000
+          for _ in $(seq 1 90); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4010/health/liveliness || echo 000)"
+            [[ "$code" == "200" ]] && break
+            sleep 2
+          done
+          [[ "$code" == "200" ]] || { echo "litellm container never became healthy"; exit 1; }
+          curl -sf http://127.0.0.1:4010/openapi.json > /tmp/new-openapi.json
+          jq -S -f docs/filter-spec.jq /tmp/new-openapi.json > /tmp/new-filtered.json
+          echo "new_filtered=/tmp/new-filtered.json" >> "$GITHUB_OUTPUT"
+          echo "Filtered spec: $(jq '.paths | length' /tmp/new-filtered.json) paths"
+
+      - name: Install oasdiff (${{ env.OASDIFF_VERSION }})
+        if: steps.detect.outputs.noop == 'false'
+        run: |
+          set -euo pipefail
+          ver="${OASDIFF_VERSION#v}"
+          curl -sfL "https://github.com/oasdiff/oasdiff/releases/download/${OASDIFF_VERSION}/oasdiff_${ver}_linux_amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin oasdiff
+          oasdiff --version
+
+      - name: Breaking-change gate
+        if: steps.detect.outputs.noop == 'false'
+        id: breaking
+        run: |
+          set -uo pipefail
+          oasdiff breaking --fail-on ERR --format text \
+            .openapi-baseline.json /tmp/new-filtered.json > /tmp/breaking.txt
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          cat /tmp/breaking.txt
+          # rc 0 = no breaking changes; 1 = breaking changes found (report, do not fail).
+          [[ "$rc" -le 1 ]] || { echo "oasdiff failed to run (rc=$rc)"; exit 1; }
+          oasdiff changelog --format text \
+            .openapi-baseline.json /tmp/new-filtered.json > /tmp/changelog.txt || true
+          echo '```' > /tmp/breaking-block.txt
+          cat /tmp/breaking.txt >> /tmp/breaking-block.txt
+          echo '```' >> /tmp/breaking-block.txt
+
+      - name: Check release notes for action-required items
+        if: steps.detect.outputs.noop == 'false'
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver="${{ steps.detect.outputs.detected }}"
+          # Find the release body: try both v-prefixed and bare tags.
+          body="$(gh api "repos/BerriAI/litellm/releases/tags/v${ver}" --jq .body 2>/dev/null \
+             || gh api "repos/BerriAI/litellm/releases/tags/${ver}" --jq .body 2>/dev/null || echo '')"
+          echo "$body" > /tmp/release-notes.md
+          hits="$(grep -inE 'breaking change|action required|x-litellm-' /tmp/release-notes.md | head -20 || true)"
+          if [[ -n "$hits" ]]; then
+            echo "hits<<EOF" >> "$GITHUB_OUTPUT"
+            echo "$hits" >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+            echo "action_required=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "action_required=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run header-contract probe against the new version
+        if: steps.detect.outputs.noop == 'false'
+        env:
+          LITELLM_IMAGE_TAG: ghcr.io/berriai/litellm:${{ steps.detect.outputs.detected }}
+        run: |
+          set -euo pipefail
+          docker compose -f e2e/docker-compose.e2e.yml --profile upstream up -d --build
+          # Wait for companion + real litellm.
+          for _ in $(seq 1 90); do
+            [[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/readyz || echo 000)" == "200" ]] && break
+            sleep 1
+          done
+          for _ in $(seq 1 90); do
+            [[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19093/health/liveliness || echo 000)" == "200" ]] && break
+            sleep 2
+          done
+          bash e2e/hdrprobe/header-probe.sh | tee hdrprobe.log
+
+      - name: Run e2e functional sweep against the new version
+        # Functional sweep only: the 160-RPS loadgen benchmark (TC-NFR-01)
+        # is a perf-regression gate, not an upstream-compat gate, and does
+        # not belong in the weekly watch. --skip-loadgen is provided by
+        # e2e/run.sh (see the validate/publish pipeline work).
+        if: steps.detect.outputs.noop == 'false'
+        env:
+          LITELLM_IMAGE_TAG: ghcr.io/berriai/litellm:${{ steps.detect.outputs.detected }}
+        run: |
+          set -uo pipefail
+          docker compose -f e2e/docker-compose.e2e.yml --profile upstream down --remove-orphans || true
+          bash e2e/run.sh --skip-loadgen 2>&1 | tee e2e.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Collect watch artifacts
+        if: >
+          steps.detect.outputs.noop == 'false' &&
+          (failure() || steps.breaking.outputs.rc == '1' || steps.notes.outputs.action_required == 'true')
+        run: |
+          mkdir -p watch-artifacts
+          cp -f hdrprobe.log e2e.log watch-artifacts/ 2>/dev/null || true
+          cp -f /tmp/breaking.txt /tmp/changelog.txt /tmp/release-notes.md watch-artifacts/ 2>/dev/null || true
+
+      - name: Upload watch artifacts
+        if: >
+          steps.detect.outputs.noop == 'false' &&
+          (failure() || steps.breaking.outputs.rc == '1' || steps.notes.outputs.action_required == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-watch-logs-${{ steps.detect.outputs.detected }}
+          path: |
+            watch-artifacts/
+            e2e/report/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Route outcome — bump PR
+        # Green across the board: open the version/digest/spec bump PR.
+        if: >
+          steps.detect.outputs.noop == 'false' &&
+          steps.breaking.outputs.rc == '0' &&
+          steps.notes.outputs.action_required == 'false' &&
+          success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver="${{ steps.detect.outputs.detected }}"
+          digest="$(docker buildx imagetools inspect "ghcr.io/berriai/litellm:${ver}" \
+            --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          branch="chore/track-litellm-${ver}"
+          git config user.name "litellm-oidc watch bot"
+          git config user.email "noreply@github.com"
+          git checkout -b "$branch"
+          echo "${ver}" > "$BASELINE_VERSION_FILE"
+          # Re-filter from the fetched spec (still on disk from the spec step).
+          jq -S -f docs/filter-spec.jq /tmp/new-openapi.json > .openapi-baseline.json
+          sed -i \
+            -E "s#ghcr.io/berriai/litellm:[0-9.]+@sha256:[0-9a-f]+#ghcr.io/berriai/litellm:${ver}@${digest}#" \
+            e2e/docker-compose.e2e.yml
+          grep -n "litellm:${ver}" e2e/docker-compose.e2e.yml
+          git add "$BASELINE_VERSION_FILE" .openapi-baseline.json e2e/docker-compose.e2e.yml
+          git commit -m "chore: track litellm ${ver}"
+          git push origin "$branch"
+          gh pr create \
+            --title "chore: track litellm ${ver}" \
+            --body "Automated weekly upstream bump. Latest stable: **${ver}** (was ${{ steps.detect.outputs.committed }}).
+          - Breaking diff (oasdiff breaking --fail-on ERR): none
+          - Header-contract probe: green
+          - e2e functional sweep: green
+          - e2e pin updated to \`${ver}@${digest}\`
+
+          Review the diff, then merge manually — this workflow never merges." \
+            --base main --head "$branch"
+
+      - name: Route outcome — issue
+        # Any red signal (breaking diff, action-required notes, probe or e2e
+        # failure): file an issue with the evidence. Also covers job failure
+        # before routing (e.g. spec fetch).
+        if: >
+          steps.detect.outputs.noop == 'false' &&
+          (failure() || steps.breaking.outputs.rc == '1' || steps.notes.outputs.action_required == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          ver="${{ steps.detect.outputs.detected }}"
+          {
+            echo "Latest stable LiteLLM **${ver}** did not pass the automated watch (baseline: ${{ steps.detect.outputs.committed }})."
+            echo
+            if [[ -n "${{ steps.breaking.outputs.rc || '' }}" && "${{ steps.breaking.outputs.rc }}" != "0" ]]; then
+              echo "## oasdiff breaking report"
+              cat /tmp/breaking-block.txt
+              echo
+              echo "## oasdiff changelog"
+              '```'
+              head -100 /tmp/changelog.txt
+              '```'
+              echo
+            fi
+            if [[ "${{ steps.notes.outputs.action_required || 'false' }}" == "true" ]]; then
+              echo "## Release-notes hits"
+              '```'
+              echo "${{ steps.notes.outputs.hits }}"
+              '```'
+              echo
+            fi
+            if [[ "$JOB_STATUS" == "failure" ]]; then
+              echo "## e2e / probe"
+              echo "The header probe or e2e sweep failed against ${ver}. Logs: workflow run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} (artifact \`upstream-watch-logs-${ver}\`)."
+              echo
+            fi
+            echo "Never merge the bump while any of the above is unresolved. Re-baseline runbook: docs/upstream-tracking.md."
+          } > /tmp/issue-body.md
+          gh issue create \
+            --title "upstream watch: litellm ${ver} needs review" \
+            --body-file /tmp/issue-body.md \
+            --label upstream-watch || \
+          gh issue create \
+            --title "upstream watch: litellm ${ver} needs review" \
+            --body-file /tmp/issue-body.md
