@@ -12,9 +12,14 @@
 //	                                        kid, ttl (Go duration, default 15m)
 //	GET /_health                            liveness
 //
-// The RSA keypair is derived deterministically from MOCKOIDC_SEED (default
-// "e2e"), so tokens minted across container restarts stay valid against the
-// same JWKS.
+// The keypair kid is derived deterministically from MOCKOIDC_SEED (default
+// "e2e"), so the JWKS advertises the same kid across container restarts.
+// The key MATERIAL is NOT reproducible: rsa.GenerateKey deliberately does
+// not guarantee determinism w.r.t. a given random stream
+// (crypto/internal/randutil.MaybeReadByte consumes an extra reader byte with
+// 50% probability), so a restart regenerates the key under the stable kid.
+// That is exactly the same-kid/re-provisioned-key scenario the e2e outage
+// stages exercise — do not "fix" it back to deterministic material.
 package main
 
 import (
@@ -244,9 +249,11 @@ func base64RawURL(n *big.Int) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// deterministicKey derives an RSA-2048 keypair deterministically from seed
-// (SHA-256 in counter mode feeding rsa.GenerateKey), so the same seed always
-// yields the same signing key across container rebuilds and restarts.
+// deterministicKey seeds an RSA-2048 keypair from seed (SHA-256 in counter
+// mode feeding rsa.GenerateKey). The seed fixes the random stream, but
+// rsa.GenerateKey is NOT deterministic w.r.t. its reader (the stdlib
+// intentionally reads an extra byte with 50% probability), so each process
+// start yields fresh key material under the same deterministic kid.
 func deterministicKey(seed string) (*rsa.PrivateKey, error) {
 	state := sha256.Sum256([]byte("litellm-oidc-e2e-key:" + seed))
 	buf := make([]byte, 0, 1024)

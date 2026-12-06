@@ -318,7 +318,7 @@ else
   record FAIL "load-all-200" "baseline ok=$B_STATUS_OK bad=$B_STATUS_BAD; companion ok=$C_STATUS_OK bad=$C_STATUS_BAD"
 fi
 
-RSS_LINE="$(docker stats --no-stream --format '{{.MemUsage}}' litellm-oidc-e2e-companion-1 2>/dev/null || docker stats --no-stream --format '{{.MemUsage}}' "$($COMPOSE ps -q companion)" 2>/dev/null || echo unknown)"
+RSS_LINE="$(docker stats --no-stream --format '{{.MemUsage}}' "$($COMPOSE ps -q companion)" 2>/dev/null || echo unknown)"
 RSS_MIB="$(echo "$RSS_LINE" | grep -oE '^[0-9.]+[KMG]iB' | head -1)"
 echo "companion RSS during/after load: $RSS_LINE"
 echo "$RSS_LINE" > "$REPORT_DIR/companion-rss.txt"
