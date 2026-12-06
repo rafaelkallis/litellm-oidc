@@ -4,6 +4,17 @@
 # The load generator is NOT a compose service: e2e/run.sh runs it via
 # `docker compose run --rm` so it can target either the companion or
 # mocklitellm directly over the compose network.
+#
+# LITELLM_IMAGE_TAG: the real LiteLLM upstream used by the upstream-tracking
+# header probe (e2e/hdrprobe/) and the new-pin e2e run. Default is the
+# tracked stable at an exact version + manifest digest (never a floating
+# tag); the weekly bump PR rewrites it. Fetch digests with
+#   docker buildx imagetools inspect ghcr.io/berriai/litellm:<ver>
+# and use the top-level index digest. See docs/upstream-tracking.md.
+
+# ${LITELLM_IMAGE_TAG:-default} keeps compose quiet when the var is unset
+# only because the default itself is spelled out; do not "simplify".
+x-litellm-image: &litellm-image ${LITELLM_IMAGE_TAG:-ghcr.io/berriai/litellm:1.112.2@sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f}
 
 services:
   mockoidc:
@@ -47,6 +58,19 @@ services:
       timeout: 2s
       retries: 30
     restart: unless-stopped
+
+  # The real LiteLLM upstream. Only used by the upstream-tracking header
+  # probe and the new-pin e2e run (profiles keep it out of the default
+  # `compose up`); the default companion stack targets mocklitellm.
+  litellm:
+    image: *litellm-image
+    profiles: ["upstream"]
+    environment:
+      - LITELLM_MASTER_KEY=sk-e2e-upstream
+    expose:
+      - "4000"
+    ports:
+      - "127.0.0.1:19093:4000"
 
   companion:
     build:
