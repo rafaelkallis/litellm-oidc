@@ -1,0 +1,86 @@
+# e2e compose stack: mock OIDC issuer + mock LiteLLM upstream + the real
+# companion image built from the repo Dockerfile. Used by e2e/run.sh.
+#
+# The load generator is NOT a compose service: e2e/run.sh runs it via
+# `docker compose run --rm` so it can target either the companion or
+# mocklitellm directly over the compose network.
+
+services:
+  mockoidc:
+    build:
+      context: .
+      dockerfile: Dockerfile.mockoidc
+    image: litellm-oidc-e2e-mockoidc:local
+    environment:
+      - MOCKOIDC_ADDR=:9091
+      - MOCKOIDC_EXTERNAL_URL=http://mockoidc:9091
+      - MOCKOIDC_AUDIENCE=litellm-gateway
+      - MOCKOIDC_SEED=e2e
+    expose:
+      - "9091"
+    # Host port 19091: run.sh uses it to mint tokens from the host.
+    ports:
+      - "127.0.0.1:19091:9091"
+    healthcheck:
+      test: ["CMD", "/mockoidc", "-probe"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    restart: unless-stopped
+
+  mocklitellm:
+    build:
+      context: .
+      dockerfile: Dockerfile.mocklitellm
+    image: litellm-oidc-e2e-mocklitellm:local
+    environment:
+      - MOCKLITELLM_ADDR=:9092
+    expose:
+      - "9092"
+    # Host port 19092: run.sh reads /_inspect and targets the mock directly
+    # in the baseline latency run.
+    ports:
+      - "127.0.0.1:19092:9092"
+    healthcheck:
+      test: ["CMD", "/mocklitellm", "-probe"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    restart: unless-stopped
+
+  companion:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: litellm-oidc:local
+    depends_on:
+      mockoidc:
+        condition: service_healthy
+      mocklitellm:
+        condition: service_healthy
+    environment:
+      - LITELLM_SERVICE_API_KEY=e2e-service-key-secret
+    volumes:
+      - ./config.e2e.yaml:/etc/litellm-oidc/config.yaml:ro
+    expose:
+      - "8080"
+    # Host port 18080: functional sweep + metrics scraping from the host.
+    ports:
+      - "127.0.0.1:18080:8080"
+    # No container healthcheck: distroless has no shell. run.sh polls /readyz
+    # from the host (K8s would use httpGet probes; see docker-compose.yml).
+    restart: unless-stopped
+
+  # The load generator. Compose is driven twice by run.sh:
+  #   docker compose run --rm loadgen -url http://companion:8080/...
+  #   docker compose run --rm loadgen -url http://mocklitellm:9092/...
+  loadgen:
+    build:
+      context: .
+      dockerfile: Dockerfile.loadgen
+    image: litellm-oidc-e2e-loadgen:local
+    profiles: ["tools"]
+    depends_on:
+      companion:
+        condition: service_started
+    entrypoint: ["/loadgen"]

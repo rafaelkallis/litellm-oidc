@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -66,9 +67,9 @@ func (r *recorder) last(n int) []recorded {
 		n = r.size
 	}
 	out := make([]recorded, 0, n)
-	start := (r.next - n + ringSize) % ringSize
+	start := (r.next - n + len(r.ring)) % len(r.ring)
 	for i := 0; i < n; i++ {
-		out = append(out, r.ring[(start+i)%ringSize])
+		out = append(out, r.ring[(start+i)%len(r.ring)])
 	}
 	return out
 }
@@ -84,6 +85,17 @@ func (r *recorder) reset() {
 
 func main() {
 	addr := envOr("MOCKLITELLM_ADDR", ":9092")
+
+	// Distroless has no shell, so the compose healthcheck runs this binary
+	// with -probe as the check itself. It performs an in-process loopback
+	// request against /_health on addr and exits 0/1 accordingly — no
+	// second listener is started.
+	for _, a := range os.Args[1:] {
+		if a == "-probe" {
+			os.Exit(probeHealth(addr))
+		}
+	}
+
 	rec := &recorder{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", chatCompletions(rec))
@@ -103,6 +115,29 @@ func envOr(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// probeHealth GETs http://127.0.0.1:<addr-port>/_health and exits 0 when it
+// answers 200. Used by the compose healthcheck (CMD /mocklitellm -probe).
+func probeHealth(addr string) int {
+	host := strings.TrimPrefix(addr, ":")
+	// TrimPrefix only strips a leading colon; a full "host:port" addr keeps
+	// its port as-is.
+	if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		host = host[i+1:]
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + host + "/_health")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mocklitellm probe: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "mocklitellm probe: status %d\n", resp.StatusCode)
+		return 1
+	}
+	return 0
 }
 
 func health(w http.ResponseWriter, _ *http.Request) {

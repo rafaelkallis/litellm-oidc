@@ -1,0 +1,71 @@
+# e2e configuration for the litellm-oidc companion.
+# issuer/jwks point at the mockoidc container; base_url at mocklitellm.
+# LITELLM_SERVICE_API_KEY is provided via the compose environment.
+
+server:
+  listen_addr: ":8080"
+  read_header_timeout: "5s"
+  stream_response_timeout: "300s"
+  max_header_bytes: 32768
+
+oidc:
+  issuer_url: "http://mockoidc:9091"
+  jwks_url: "http://mockoidc:9091/jwks.json"
+  audiences: ["litellm-gateway"]
+  # Short refresh interval so the e2e run's mockoidc stop/start (stage 3)
+  # is recovered by the background refresh loop within seconds instead of
+  # the production default 15m (upstream cache-recovery is tracked
+  # separately; see the run.sh note on this).
+  jwks_refresh_interval: "5s"
+  jwks_min_refresh_cooldown: "10s"
+
+litellm:
+  base_url: "http://mocklitellm:9092"
+  service_api_key_env: "LITELLM_SERVICE_API_KEY"
+  blocked_path_prefixes:
+    - "/ui"
+    - "/key/"
+    - "/user/"
+    - "/team/"
+    - "/organization/"
+    - "/global/"
+    - "/spend/"
+    - "/config/"
+
+mapping:
+  user_id_claim: "sub"
+  email_claim: "email"
+  client_id_claims: ["azp", "client_id", "client"]
+  default_client_id: "unknown-client"
+  org_id_claim: "org_id"
+  default_org_id: "default-org"
+  team_id_claim: "teams"
+  default_team_id: "default-team"
+  project_header: "x-project-id"
+  default_project_id: "default-project"
+  missing_project_policy: "default"
+  allowed_projects_by_org: {}
+
+headers:
+  strip_prefixes: ["x-litellm-"]
+  end_user_id_header: "x-litellm-end-user-id"
+  metadata_header: "x-litellm-spend-logs-metadata"
+  tags_header: "x-litellm-tags"
+  trace_id_header: "x-litellm-trace-id"
+  tag_format:
+    - "org:{org_id}"
+    - "team:{team_id}"
+    - "project:{project_id}"
+    - "client:{client_id}"
+
+body_policy:
+  enabled: true
+  max_json_body_bytes: 4194304
+  tags_mode: "merge_allowlisted"
+  allowed_client_tags_prefix: "custom:"
+
+observability:
+  log_level: "info"
+  metrics_path: "/metrics"
+  healthz_path: "/healthz"
+  readyz_path: "/readyz"

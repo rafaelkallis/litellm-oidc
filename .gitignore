@@ -21,3 +21,5 @@ go.work.sum
 config.yaml
 config.local.yaml
 .env
+# e2e artifacts (compose logs, load reports) are local-only
+/report/

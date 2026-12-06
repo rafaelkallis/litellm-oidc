@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -38,6 +39,20 @@ func main() {
 	seed := envOr("MOCKOIDC_SEED", "e2e")
 	external := envOr("MOCKOIDC_EXTERNAL_URL", "http://localhost:9091")
 	audience := envOr("MOCKOIDC_AUDIENCE", "litellm-gateway")
+
+	// Distroless has no shell, so the compose healthcheck runs this binary
+	// with -probe as the check itself. It performs an in-process loopback
+	// request against /_health on addr and exits 0/1 accordingly — no
+	// second listener is started.
+	probe := false
+	for _, a := range os.Args[1:] {
+		if a == "-probe" {
+			probe = true
+		}
+	}
+	if probe {
+		os.Exit(probeHealth(addr))
+	}
 
 	key, err := deterministicKey(seed)
 	if err != nil {
@@ -62,6 +77,29 @@ func envOr(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// probeHealth GETs http://127.0.0.1:<addr-port>/_health and exits 0 when it
+// answers 200. Used by the compose healthcheck (CMD /mockoidc -probe).
+func probeHealth(addr string) int {
+	host := strings.TrimPrefix(addr, ":")
+	// TrimPrefix only strips a leading colon; a full "host:port" addr keeps
+	// its port as-is.
+	if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		host = host[i+1:]
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + host + "/_health")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mockoidc probe: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "mockoidc probe: status %d\n", resp.StatusCode)
+		return 1
+	}
+	return 0
 }
 
 func health(w http.ResponseWriter, _ *http.Request) {
@@ -154,8 +192,11 @@ func token(key *rsa.PrivateKey, kid, issuer, defaultAud string) http.HandlerFunc
 			claims["teams"] = strings.Split(teams, ",")
 		}
 
-		signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, claims).
-			SignedString(key)
+		// The kid header is mandatory: the companion's JWKS cache keys
+		// lookups by kid, and an unknown kid fails signature verification.
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+		tok.Header["kid"] = kid
+		signed, err := tok.SignedString(key)
 		if err != nil {
 			http.Error(w, "sign token", http.StatusInternalServerError)
 			return
