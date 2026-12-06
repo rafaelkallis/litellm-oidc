@@ -425,6 +425,117 @@ func TestOutageFetchesBoundedWhileIssuerDown(t *testing.T) {
 	}
 }
 
+// TestSameKidReprovisionWithinCooldownNoPriorRefresh reproduces the e2e
+// config-restore flight edge case that the first recovery fix did not close:
+// the issuer restarts shortly after companion startup (outage shorter than
+// the minimum cooldown, NO refresh attempted during the outage), so the
+// cooldown is still armed by the STARTUP fetch when the first post-restart
+// token arrives. The signature failure against the cached kid is positive
+// staleness evidence, so the on-demand refresh must waive the cooldown down
+// to staleRetryThreshold and recover — not wait out the cooldown (10s in
+// production) or a full refresh interval (15m).
+//
+// The timings are scaled down but keep the production invariant
+// staleRetryThreshold < JWKSMinRefreshCooldown (here 200ms < 2s).
+func TestSameKidReprovisionWithinCooldownNoPriorRefresh(t *testing.T) {
+	origThreshold := staleRetryThreshold
+	staleRetryThreshold = 200 * time.Millisecond
+	t.Cleanup(func() { staleRetryThreshold = origThreshold })
+
+	issuer := newOutageIssuer(t, "cooldown")
+	val := newOutageValidator(t, issuer, func(o *Options) {
+		o.JWKSRefreshInterval = time.Hour          // no recovery from the loop
+		o.JWKSMinRefreshCooldown = 2 * time.Second // armed by the startup fetch
+	})
+
+	oldKID := issuer.kid
+	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
+		t.Fatalf("pre-outage valid token rejected: %v", err)
+	}
+
+	// Restart with regenerated key material under the SAME kid. No token is
+	// validated while the issuer is down, so no refresh is attempted during
+	// the outage window — lastAttempt stays at the startup fetch.
+	issuer.Stop()
+	issuer.key = testutil.MustNewRSAKeyPair()
+	issuer.kid = oldKID
+	issuer.Start()
+
+	// Pin lastAttempt to now (the test would otherwise race the natural
+	// elapsed time between the startup fetch and this check): a token
+	// arriving while the last refresh is younger than staleRetryThreshold
+	// must still be REJECTED — the waiver cannot bypass an attempt made
+	// within the threshold itself (storm guard).
+	val.cache.refreshMu.Lock()
+	val.cache.lastAttempt = time.Now()
+	val.cache.refreshMu.Unlock()
+	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, oldKID)); !isAuthReject(err) {
+		t.Fatalf("err = %v, want rejection while the last refresh is younger than the staleness threshold", err)
+	}
+
+	// Once the threshold has elapsed since the startup fetch, the same
+	// signature failure must trigger the waived refresh and the token must
+	// be accepted — long before the 2s cooldown, and with the 1h interval
+	// the background loop cannot rescue it.
+	time.Sleep(250 * time.Millisecond)
+	before := issuer.JWKSFetches()
+	if err := waitAccept(t, val, issuer.Token(15*time.Minute, oldKID), 3*time.Second); err != nil {
+		t.Fatalf("token signed by re-provisioned key not accepted within cooldown: %v", err)
+	}
+	if got := issuer.JWKSFetches(); got != before+1 {
+		t.Fatalf("waived refresh fetched %d times, want exactly 1", got-before)
+	}
+}
+
+// TestStaleWaiverKeepsSignatureFailureRefetchesBounded pins the storm-guard
+// side of the waiver: with staleRetryThreshold < JWKSMinRefreshCooldown,
+// sustained signature failures against a cached kid still refetch at most
+// once per staleRetryThreshold — never once per request (TC-AUTH-11
+// analogue for the same-kid path).
+func TestStaleWaiverKeepsSignatureFailureRefetchesBounded(t *testing.T) {
+	origThreshold := staleRetryThreshold
+	staleRetryThreshold = 250 * time.Millisecond
+	t.Cleanup(func() { staleRetryThreshold = origThreshold })
+
+	issuer := newOutageIssuer(t, "waiver-storm")
+	val := newOutageValidator(t, issuer, func(o *Options) {
+		o.JWKSRefreshInterval = time.Hour
+		o.JWKSMinRefreshCooldown = 2 * time.Second
+	})
+
+	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
+		t.Fatalf("pre-outage valid token rejected: %v", err)
+	}
+
+	// Key material that signs nothing we accept, under the cached kid: every
+	// request fails signature verification and wants a (waived) refresh.
+	oldKID := issuer.kid
+	issuer.key = testutil.MustNewRSAKeyPair()
+	issuer.kid = oldKID
+	foreign := testutil.MustNewRSAKeyPair()
+	badToken := testutil.MustMintToken(testutil.TokenOptions{
+		Key:       foreign,
+		KeyID:     oldKID,
+		Issuer:    issuer.URL(),
+		Audience:  []string{issuer.aud},
+		Subject:   "user-outage",
+		ExpiresIn: 15 * time.Minute,
+	})
+
+	// ~11 requests spread over ~1s: with a 250ms waiver window the refetches
+	// are bounded by the window count, not the request count.
+	for i := 0; i < 10; i++ {
+		if _, err := val.ParseAndValidate(badToken); !isAuthReject(err) {
+			t.Fatalf("request %d: err = %v, want rejection", i, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// Startup (1) + at most one waived attempt per 250ms window across ~1s.
+	if got := issuer.JWKSFetches(); got > 6 {
+		t.Fatalf("JWKS fetched %d times for 10 same-kid signature failures under the waiver, want <= 6", got)
+	}
+}
+
 // TestHangingFetchDoesNotStallValidation guards the fetch-timeout side of
 // the report: when the issuer accepts connections but the JWKS endpoint
 // never answers, a signature-failure-triggered refresh must time out at
