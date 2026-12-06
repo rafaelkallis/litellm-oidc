@@ -61,7 +61,9 @@ func (o *outageIssuer) listen() {
 	o.t.Helper()
 	// First bind picks an ephemeral port; every restart rebinds the SAME
 	// address (Go sets SO_REUSEADDR, so rebinding after Close works).
+	o.mu.Lock()
 	addr := o.addr
+	o.mu.Unlock()
 	if addr == "" {
 		addr = "127.0.0.1:0"
 	}
@@ -69,17 +71,21 @@ func (o *outageIssuer) listen() {
 	if err != nil {
 		o.t.Fatalf("outage issuer listen on %s: %v", addr, err)
 	}
+	o.mu.Lock()
 	o.addr = ln.Addr().String()
+	o.up = true
+	o.mu.Unlock()
 	o.ln = ln
 	o.srv = &http.Server{Handler: o.mux, ReadHeaderTimeout: 2 * time.Second}
 	go func() { _ = o.srv.Serve(ln) }()
-	o.mu.Lock()
-	o.up = true
-	o.mu.Unlock()
 }
 
 // URL is the issuer's base URL. Constant across stop/start cycles.
-func (o *outageIssuer) URL() string { return "http://" + o.ln.Addr().String() }
+func (o *outageIssuer) URL() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return "http://" + o.addr
+}
 
 // Stop tears the issuer down the way a stopped container is: the listener is
 // closed, so connections are refused rather than answered with 500s.
