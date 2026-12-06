@@ -1,0 +1,76 @@
+# golangci-lint configuration for litellm-oidc.
+#
+# Deliberately minimal: the repo relies on gofmt/go vet (Makefile) plus the
+# standard-library-first style already in the codebase. Enable a small set of
+# bug-finding linters over the defaults; keep it lint-clean rather than
+# piling on opinionated style linters that fight the existing code.
+
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errorlint
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - prealloc
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - wastedassign
+  settings:
+    staticcheck:
+      checks:
+        - all
+        # QF1008 ("could remove embedded field from selector") flags
+        # intentional explicitness on the Duration type's embedded
+        # time.Duration; readability there beats the shortening.
+        - -QF1008
+  exclusions:
+    generated: strict
+    rules:
+      # Test code: fixed ports/keys, deliberate error suppression, and
+      # parameterized helpers kept for symmetry are fine in tests.
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+          - noctx
+      # Test-only helpers with a single current caller are kept general on
+      # purpose (mirroring upstream tables); unparam noise otherwise.
+      - path: internal/(bodypolicy/bodypolicy_test|server/harness_test)\.go
+        linters:
+          - unparam
+      # Unused test helpers kept for the next assertions that need them.
+      - path: internal/(headers/helpers_test|oidc/validator_test)\.go
+        linters:
+          - unused
+      # keep signatures stable: refreshOnDemand's result is read by future
+      # callers; reject keeps the ResponseWriter for call-site symmetry with
+      # the write paths.
+      - path: internal/(oidc/cache|server/accesslog)\.go
+        linters:
+          - unparam
+      # Config paths come from the operator (flag/env/ConfigMap mount), not
+      # user HTTP input; G304 does not apply to a trusted control plane.
+      - path: internal/config/load\.go
+        linters:
+          - gosec
+        text: "G304"
+      # The proxy must close upstream bodies even on the streaming error
+      # paths where a checked close cannot meaningfully recover; the response
+      # writer already reported the failure.
+      - path: internal/(proxy/proxy|oidc/jwks)\.go
+        linters:
+          - errcheck
+        text: "resp.Body.Close"
+
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    generated: strict

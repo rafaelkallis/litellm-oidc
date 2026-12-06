@@ -1,0 +1,157 @@
+# validate.yml — PR / push-to-main validation pipeline.
+#
+# Four independent jobs run in parallel (contents: read only):
+#   lint          golangci-lint v2 (config: .golangci.yml)
+#   test          go vet + full race-enabled test suite
+#   docker-build  single-arch amd64 image build + startup smoke + trivy (report-only)
+#   e2e           compose stack + functional sweep (pull_request skips the
+#                 160-RPS loadgen stage via `e2e/run.sh --skip-loadgen`)
+#
+# All third-party actions are pinned to full commit SHAs (verified via
+# gh api repos/<owner>/<repo>/commits/<tag>); comments name the tag each
+# SHA corresponds to.
+name: validate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint (golangci-lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.13.2
+          args: --timeout 5m
+
+  test:
+    name: test (vet + race)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test (race, full suite)
+        run: go test -race -count=1 ./...
+
+  docker-build:
+    name: docker-build + smoke + trivy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (amd64, load to local daemon)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: litellm-oidc:validate
+          cache-from: type=gha,scope=validate-amd64
+          cache-to: type=gha,scope=validate-amd64,mode=max
+
+      # The binary has no --version/--help flag: it takes -config and runs.
+      # Smoke test = clean startup against a minimal config whose issuer and
+      # upstream point at a closed port. The JWKS initial load is
+      # asynchronous (internal/oidc/cache.go), so startup logging appears
+      # even with unreachable endpoints; the process must stay up.
+      - name: Smoke test (container starts cleanly)
+        run: |
+          cat > "$RUNNER_TEMP/config-smoke.yaml" <<'YAML'
+          server:
+            listen_addr: ":8080"
+          oidc:
+            issuer_url: "http://127.0.0.1:1"
+            jwks_url: "http://127.0.0.1:1/jwks.json"
+            audiences: ["smoke"]
+          litellm:
+            base_url: "http://127.0.0.1:1"
+            service_api_key_env: "LITELLM_SERVICE_API_KEY"
+          YAML
+          docker run -d --name smoke \
+            -e LITELLM_SERVICE_API_KEY=smoke-key \
+            --mount type=bind,src="$RUNNER_TEMP/config-smoke.yaml",dst=/etc/litellm-oidc/config.yaml,readonly \
+            litellm-oidc:validate
+          ok=0
+          for _ in $(seq 1 15); do
+            if docker logs smoke 2>&1 | grep -q '"msg":"litellm-oidc starting"'; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          docker logs smoke 2>&1 | tail -20 || true
+          docker rm -f smoke >/dev/null 2>&1 || true
+          if [ "$ok" != "1" ]; then
+            echo "smoke failed: 'litellm-oidc starting' never logged"
+            exit 1
+          fi
+
+      # Report-only: surfaces CRITICAL/HIGH (non-dismissed) findings in the
+      # job log without failing the build.
+      - name: Trivy scan (report-only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: litellm-oidc:validate
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+  e2e:
+    name: e2e (compose sweep)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      EVENT: ${{ github.event_name }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # PRs skip the stage-4 160-RPS loadgen budget check to stay bounded
+      # (~10 min); push-to-main runs the full sweep including loadgen.
+      - name: Run e2e suite
+        run: |
+          args=()
+          if [ "$EVENT" = "pull_request" ]; then
+            args+=(--skip-loadgen)
+          fi
+          bash e2e/run.sh "${args[@]}"
