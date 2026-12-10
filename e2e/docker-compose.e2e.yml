@@ -26,7 +26,12 @@ services:
       - MOCKOIDC_ADDR=:9091
       - MOCKOIDC_EXTERNAL_URL=http://mockoidc:9091
       - MOCKOIDC_AUDIENCE=litellm-gateway
-      - MOCKOIDC_SEED=e2e
+      # Signing key persisted here across stop/start AND container
+      # recreation (named volume). Regenerating the key on restart used to
+      # leave the companion's same-kid cache stale -> loadgen 401s.
+      - MOCKOIDC_KEY_FILE=/keys/mockoidc-signing-key.pem
+    volumes:
+      - mockoidc-keys:/keys
     expose:
       - "9091"
     # Host port 19091: run.sh uses it to mint tokens from the host.
@@ -112,3 +117,10 @@ services:
       companion:
         condition: service_started
     entrypoint: ["/loadgen"]
+
+volumes:
+  # Persists the mock OIDC signing key across container restarts and
+  # `compose down` (run.sh never passes -v), so the kid/material pair stays
+  # stable across stages and back-to-back e2e runs. `compose down -v` (not
+  # used here) would drop it and intentionally mint a fresh key.
+  mockoidc-keys:

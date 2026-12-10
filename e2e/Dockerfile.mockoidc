@@ -10,10 +10,16 @@ RUN go mod download
 COPY mockoidc/ mockoidc/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" \
     -o /out/mockoidc ./mockoidc
+# Seed the image with a writable /keys directory: when the compose named
+# volume is first mounted over it, Docker copies this directory (including
+# its ownership/mode) into the empty volume, so the nonroot process can
+# persist the signing key there.
+RUN mkdir -p /out/keys && chmod 0777 /out/keys
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-COPY --from=build /out/mockoidc /mockoidc
+COPY --from=build --chown=nonroot:nonroot /out/mockoidc /mockoidc
+COPY --from=build --chown=nonroot:nonroot /out/keys /keys
 
 EXPOSE 9091
 USER nonroot:nonroot

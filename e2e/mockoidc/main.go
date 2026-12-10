@@ -12,27 +12,37 @@
 //	                                        kid, ttl (Go duration, default 15m)
 //	GET /_health                            liveness
 //
-// The keypair kid is derived deterministically from MOCKOIDC_SEED (default
-// "e2e"), so the JWKS advertises the same kid across container restarts.
-// The key MATERIAL is NOT reproducible: rsa.GenerateKey deliberately does
-// not guarantee determinism w.r.t. a given random stream
-// (crypto/internal/randutil.MaybeReadByte consumes an extra reader byte with
-// 50% probability), so a restart regenerates the key under the stable kid.
-// That is exactly the same-kid/re-provisioned-key scenario the e2e outage
-// stages exercise — do not "fix" it back to deterministic material.
+// The signing key is persisted to MOCKOIDC_KEY_FILE (default
+// /keys/mockoidc-signing-key.pem, a compose named volume) on first start and
+// reloaded on every subsequent start. Persisting the MATERIAL is what makes
+// container restarts deterministic: rsa.GenerateKey cannot be seeded
+// reproducibly (crypto/internal/randutil.MaybeReadByte consumes an extra
+// random byte with 50% probability), so regenerating on each start used to
+// publish fresh material under the same kid and make the companion's cached
+// key stale (loadgen 401s after the stage-3 mockoidc restart).
+//
+// The kid is derived from the persisted public key, so kid and material
+// change together: a new key file always gets a new kid (unknown-kid refresh
+// on the companion) and an unchanged file always keeps the same kid.
 package main
 
 import (
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math/big"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -41,7 +51,7 @@ import (
 
 func main() {
 	addr := envOr("MOCKOIDC_ADDR", ":9091")
-	seed := envOr("MOCKOIDC_SEED", "e2e")
+	keyFile := envOr("MOCKOIDC_KEY_FILE", "/keys/mockoidc-signing-key.pem")
 	external := envOr("MOCKOIDC_EXTERNAL_URL", "http://localhost:9091")
 	audience := envOr("MOCKOIDC_AUDIENCE", "litellm-gateway")
 
@@ -59,11 +69,14 @@ func main() {
 		os.Exit(probeHealth(addr))
 	}
 
-	key, err := deterministicKey(seed)
+	key, err := loadOrCreateKey(keyFile)
 	if err != nil {
-		log.Fatalf("mockoidc: derive key: %v", err)
+		log.Fatalf("mockoidc: load signing key: %v", err)
 	}
-	kid := deriveKID(seed)
+	kid, err := deriveKID(key)
+	if err != nil {
+		log.Fatalf("mockoidc: derive kid: %v", err)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", discovery(external, kid))
@@ -249,38 +262,73 @@ func base64RawURL(n *big.Int) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// deterministicKey seeds an RSA-2048 keypair from seed (SHA-256 in counter
-// mode feeding rsa.GenerateKey). The seed fixes the random stream, but
-// rsa.GenerateKey is NOT deterministic w.r.t. its reader (the stdlib
-// intentionally reads an extra byte with 50% probability), so each process
-// start yields fresh key material under the same deterministic kid.
-func deterministicKey(seed string) (*rsa.PrivateKey, error) {
-	state := sha256.Sum256([]byte("litellm-oidc-e2e-key:" + seed))
-	buf := make([]byte, 0, 1024)
-	for len(buf) < 1024 {
-		state = sha256.Sum256(state[:])
-		buf = append(buf, state[:]...)
+// loadOrCreateKey loads the PEM-encoded RSA private key at path, or generates
+// a fresh RSA-2048 key and persists it there (0600, atomic rename) on first
+// start. Persisting the material is the only way to keep it stable across
+// restarts: rsa.GenerateKey draws from crypto/rand and cannot be seeded.
+func loadOrCreateKey(path string) (*rsa.PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err == nil {
+		return parsePrivateKey(data)
 	}
-	// rsa.GenerateKey drains the reader lazily; a fixed-size stream is fine.
-	r := &counterReader{buf: buf}
-	return rsa.GenerateKey(r, 2048)
-}
-
-func deriveKID(seed string) string {
-	sum := sha256.Sum256([]byte("litellm-oidc-e2e-kid:" + seed))
-	return base64.RawURLEncoding.EncodeToString(sum[:16])
-}
-
-type counterReader struct {
-	buf []byte
-	off int
-}
-
-func (r *counterReader) Read(p []byte) (int, error) {
-	if r.off >= len(r.buf) {
-		return 0, io.EOF
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	n := copy(p, r.buf[r.off:])
-	r.off += n
-	return n, nil
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, fmt.Errorf("generate RSA key: %w", err)
+	}
+	block := &pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create key dir: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, pem.EncodeToMemory(block), 0o600); err != nil {
+		return nil, fmt.Errorf("write %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return nil, fmt.Errorf("persist %s: %w", path, err)
+	}
+	return key, nil
+}
+
+func parsePrivateKey(data []byte) (*rsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("no PEM block found")
+	}
+	switch block.Type {
+	case "RSA PRIVATE KEY":
+		return x509.ParsePKCS1PrivateKey(block.Bytes)
+	case "PRIVATE KEY":
+		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		key, ok := parsed.(*rsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("PKCS#8 key is %T, want *rsa.PrivateKey", parsed)
+		}
+		return key, nil
+	default:
+		return nil, fmt.Errorf("unsupported PEM block %q", block.Type)
+	}
+}
+
+// deriveKID fingerprints the public key (SHA-256 of its PKIX DER, first 16
+// bytes, base64url). Deriving the kid from the material keeps the two in
+// lockstep: the same persisted key always advertises the same kid, and a
+// different key can never masquerade under an old kid.
+func deriveKID(key *rsa.PrivateKey) (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(der)
+	return base64.RawURLEncoding.EncodeToString(sum[:16]), nil
 }
