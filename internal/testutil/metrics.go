@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,11 +46,15 @@ type MetricFamily struct {
 
 // Scrape fetches and parses the endpoint. Non-200 responses are an error.
 func (s *MetricsScraper) Scrape() ([]MetricFamily, error) {
-	resp, err := http.Get(s.url)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, s.url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("testutil: build scrape request %s: %w", s.url, err)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("testutil: scrape %s: %w", s.url, err)
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck // best-effort close in test helper
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("testutil: scrape %s: status %d", s.url, resp.StatusCode)
 	}
@@ -123,7 +128,7 @@ func parseSampleLine(line string) (MetricSample, error) {
 	s := MetricSample{Labels: map[string]string{}}
 
 	// Split off the label block, if any.
-	rest := line
+	var rest string
 	if i := strings.IndexByte(line, '{'); i >= 0 {
 		j := strings.IndexByte(line[i:], '}')
 		if j < 0 {
@@ -251,7 +256,7 @@ func MustHaveMetric(t *testing.T, families []MetricFamily, name string) {
 	}
 }
 
-// GeAtLeast fails the test unless the named metric exists with value >= min.
+// ValueAtLeast fails the test unless the named metric exists with value >= min.
 func ValueAtLeast(t *testing.T, families []MetricFamily, name string, wantLabels map[string]string, min float64) float64 {
 	t.Helper()
 	v := MustSample(t, families, name, wantLabels)

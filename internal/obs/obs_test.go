@@ -32,7 +32,7 @@ func TestHandlerServesRegistryMetrics(t *testing.T) {
 	// uninitialized Vec families are legitimately absent from the
 	// exposition.
 	resp := httptest.NewRecorder()
-	o.Middleware(okHandler(0)).ServeHTTP(resp, httptest.NewRequest("GET", "/v1/models", nil))
+	o.Middleware(okHandler(0)).ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 	if resp.Code != http.StatusOK {
 		t.Fatalf("middleware status = %d, want 200", resp.Code)
 	}
@@ -104,7 +104,7 @@ func TestConcurrentRequestsAreCounted(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			resp := httptest.NewRecorder()
-			h.ServeHTTP(resp, httptest.NewRequest("GET", "/v1/models", nil))
+			h.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 			if resp.Code != http.StatusOK {
 				t.Errorf("status = %d, want 200", resp.Code)
 			}

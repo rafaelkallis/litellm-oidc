@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"context"
 	"fmt"
 	"net"
 )
@@ -12,11 +13,11 @@ import (
 // port) when possible, and use FreePort only when a config file or flag
 // needs a concrete address up front.
 func FreePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, fmt.Errorf("testutil: find free port: %w", err)
 	}
-	defer l.Close()
+	defer l.Close() //nolint:errcheck // best-effort close in test helper
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 

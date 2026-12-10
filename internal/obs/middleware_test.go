@@ -154,7 +154,7 @@ func TestMiddlewareNoTemplateFallsBackToUnknown(t *testing.T) {
 
 	h := o.Middleware(okHandler(0))
 	resp := httptest.NewRecorder()
-	h.ServeHTTP(resp, httptest.NewRequest("POST", "/v1/chat/completions", nil))
+	h.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
 
 	v := sampleValue(t, metricsScraper(server.URL).MustScrape(t), MetricRequestsTotal, map[string]string{
 		LabelMethod:       "POST",
@@ -288,7 +288,7 @@ func TestMiddlewareNonSSENotCountedAsStream(t *testing.T) {
 	server := httptest.NewServer(o.Handler())
 	t.Cleanup(server.Close)
 
-	o.Middleware(okHandler(0)).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/v1/models", nil))
+	o.Middleware(okHandler(0)).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 
 	fams := metricsScraper(server.URL).MustScrape(t)
 	if v := sampleValue(t, fams, MetricActiveStreams, nil); v != 0 {

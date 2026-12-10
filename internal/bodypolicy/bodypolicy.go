@@ -234,7 +234,7 @@ func (p *Policy) Apply(body []byte, systemTags []string) (Result, error) {
 	dec.UseNumber()
 	var doc any
 	if err := dec.Decode(&doc); err != nil {
-		return Result{}, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+		return Result{}, fmt.Errorf("%w: %w", ErrInvalidJSON, err)
 	}
 	if dec.More() {
 		return Result{}, fmt.Errorf("%w: trailing data after JSON document", ErrInvalidJSON)
