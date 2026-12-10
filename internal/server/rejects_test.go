@@ -1,15 +1,18 @@
 package server_test
 
-// HTTP-pipeline authentication rejection coverage that complements the unit
-// tests in the oidc package: every case here drives a real request through the
-// full harness (config.Load -> oidc validator -> server pipeline -> mock
-// LiteLLM) and asserts both the client-visible response and that the mock
-// upstream was never contacted.
+// HTTP-pipeline rejection coverage that complements the unit tests in the
+// oidc/mapping/bodypolicy packages: every case here drives a real request
+// through the full harness (config.Load -> oidc validator -> server pipeline
+// -> mock LiteLLM) and asserts both the client-visible response and that the
+// mock upstream was never contacted.
 //
-// Covers tests.md TC-AUTH-02..08 at the HTTP layer and TC-AUTH-03's
-// scheme/empty-token variants.
+// Covers tests.md TC-AUTH-02..08 at the HTTP layer, TC-AUTH-03's
+// scheme/empty-token variants, TC-MAP-08 (missing_project_policy: "reject"),
+// TC-BODY-07 (413 for oversized JSON bodies, both declared Content-Length and
+// chunked/unknown length), and TC-BODY-01 (tags_mode: "strip" end-to-end).
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -186,5 +189,112 @@ func TestTCMap08MissingProjectRejectPolicy(t *testing.T) {
 	assertResponseStatus(t, resp, http.StatusOK)
 	if reqs := h.litellm.WaitForRequests(1, 2*time.Second); len(reqs) != 1 {
 		t.Fatalf("upstream received %d requests, want 1", len(reqs))
+	}
+}
+
+// TC-BODY-07: an oversized JSON body is rejected 413 before proxying, both
+// when the length is declared via Content-Length and when it is unknown
+// (chunked transfer encoding). ReadBody guards the advertised length up front
+// and the streamed bytes via an io.LimitReader. After the rejections the
+// server must still serve a normal request on a sane connection.
+func TestTCBody07OversizedBody(t *testing.T) {
+	h := newHarness(t, func(y string) string {
+		// Shrink the guard so the test body stays small.
+		return strings.Replace(y, `max_json_body_bytes: 1048576`, `max_json_body_bytes: 64`, 1)
+	})
+	h.waitReady()
+
+	oversized := `{"model":"gpt-4o","messages":[{"role":"user","content":"` +
+		strings.Repeat("x", 128) + `"}]}`
+	if len(oversized) <= 64 {
+		t.Fatalf("test body is %d bytes, must exceed the 64-byte guard", len(oversized))
+	}
+	headers := func() map[string]string {
+		return map[string]string{
+			"Authorization": "Bearer " + h.mintToken(nil),
+			"Content-Type":  "application/json",
+		}
+	}
+
+	t.Run("declared_content_length", func(t *testing.T) {
+		h.litellm.Reset()
+		// strings.Reader gives http.NewRequest a known length, so the request
+		// carries an explicit Content-Length.
+		resp := doRawRequest(t, h, http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(oversized), headers())
+		defer resp.Body.Close()
+		assertResponseStatus(t, resp, http.StatusRequestEntityTooLarge)
+		if n := h.litellm.RecordedCount(); n != 0 {
+			t.Errorf("upstream received %d requests, want 0 (oversized body must reject before proxying)", n)
+		}
+	})
+
+	t.Run("chunked_unknown_length", func(t *testing.T) {
+		h.litellm.Reset()
+		// An io.NopCloser-wrapped reader is not a recognized in-memory body
+		// type, so http.NewRequest leaves ContentLength at 0 and the transport
+		// frames the body with chunked transfer encoding (unknown length).
+		resp := doRawRequest(t, h, http.MethodPost, "/v1/chat/completions",
+			io.NopCloser(strings.NewReader(oversized)), headers())
+		defer resp.Body.Close()
+		assertResponseStatus(t, resp, http.StatusRequestEntityTooLarge)
+		if n := h.litellm.RecordedCount(); n != 0 {
+			t.Errorf("upstream received %d requests, want 0 (oversized chunked body must reject before proxying)", n)
+		}
+	})
+
+	t.Run("server_still_healthy", func(t *testing.T) {
+		h.litellm.Reset()
+		// A normal request after the rejections proves the connection and
+		// server survived the early responses.
+		resp := doRawRequest(t, h, http.MethodGet, "/v1/models", nil,
+			map[string]string{"Authorization": "Bearer " + h.mintToken(nil)})
+		defer resp.Body.Close()
+		assertResponseStatus(t, resp, http.StatusOK)
+		if reqs := h.litellm.WaitForRequests(1, 2*time.Second); len(reqs) != 1 {
+			t.Fatalf("upstream received %d requests after recovery, want 1", len(reqs))
+		}
+	})
+}
+
+// TC-BODY-01 (combined pipeline): with tags_mode "strip", a JSON body's
+// top-level "tags" field is removed while the x-litellm-tags header still
+// carries the resolved system tags. This exercises the body policy and the
+// header injection in one request.
+func TestTCBody01StripTagsMode(t *testing.T) {
+	h := newHarness(t, func(y string) string {
+		return strings.Replace(y, `tags_mode: "overwrite"`, `tags_mode: "strip"`, 1)
+	})
+	h.waitReady()
+
+	resp, err := h.authedRequest(http.MethodPost, "/v1/chat/completions",
+		`{"model":"gpt-4o","tags":["user-tag"],"messages":[]}`, "application/json", nil)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	assertResponseStatus(t, resp, http.StatusOK)
+
+	reqs := h.litellm.WaitForRequests(1, 2*time.Second)
+	if len(reqs) != 1 {
+		t.Fatalf("upstream received %d requests, want 1", len(reqs))
+	}
+	got := reqs[0]
+
+	var payload map[string]any
+	if err := json.Unmarshal(got.Body, &payload); err != nil {
+		t.Fatalf("upstream body is not valid JSON: %q", got.BodyString())
+	}
+	if _, present := payload["tags"]; present {
+		t.Errorf("upstream body still carries tags in strip mode: %s", got.BodyString())
+	}
+	if payload["model"] != "gpt-4o" {
+		t.Errorf("upstream body model = %v, want gpt-4o", payload["model"])
+	}
+
+	// System tags still reach LiteLLM via the header (TC-HDR-05 cross-check).
+	wantTags := "org:org-acme,team:default-team,project:default-project,client:claude-code"
+	if gotTags := got.Header.Get("X-Litellm-Tags"); gotTags != wantTags {
+		t.Errorf("upstream x-litellm-tags = %q, want %q", gotTags, wantTags)
 	}
 }
