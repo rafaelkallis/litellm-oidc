@@ -149,10 +149,12 @@ jobs:
           echo "$body" > /tmp/release-notes.md
           hits="$(grep -inE 'breaking change|action required|x-litellm-' /tmp/release-notes.md | head -20 || true)"
           if [[ -n "$hits" ]]; then
-            echo "hits<<EOF" >> "$GITHUB_OUTPUT"
-            echo "$hits" >> "$GITHUB_OUTPUT"
-            echo "EOF" >> "$GITHUB_OUTPUT"
-            echo "action_required=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "hits<<EOF"
+              echo "$hits"
+              echo "EOF"
+              echo "action_required=true"
+            } >> "$GITHUB_OUTPUT"
           else
             echo "action_required=false" >> "$GITHUB_OUTPUT"
           fi
