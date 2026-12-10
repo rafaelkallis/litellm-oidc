@@ -196,6 +196,23 @@ func newOutageValidator(t *testing.T, issuer *outageIssuer, mutate func(*Options
 	return val
 }
 
+// waitReady polls the validator's readiness signal until the initial JWKS
+// load has succeeded or the deadline expires. New starts that load in a
+// background goroutine and returns immediately, so a test that expects a
+// pre-outage token to be accepted must synchronize on Ready() instead of
+// racing it (otherwise ParseAndValidate can return ErrNotReady under -race).
+func waitReady(t *testing.T, val *Validator) {
+	t.Helper()
+	const within = 2 * time.Second
+	deadline := time.Now().Add(within)
+	for !val.Ready() {
+		if time.Now().After(deadline) {
+			t.Fatalf("validator not Ready within %v (initial JWKS load did not complete)", within)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // waitAccept polls ParseAndValidate until the token is accepted or the
 // deadline expires, returning the last error.
 func waitAccept(t *testing.T, val *Validator, token string, within time.Duration) error {
@@ -222,6 +239,7 @@ func waitAccept(t *testing.T, val *Validator, token string, within time.Duration
 func TestRecoverAfterIssuerOutageWithSameKid(t *testing.T) { // TC-AUTH-12 (outage half)
 	issuer := newOutageIssuer(t, "same")
 	val := newOutageValidator(t, issuer, nil)
+	waitReady(t, val)
 
 	token := issuer.Token(15*time.Minute, "")
 	if _, err := val.ParseAndValidate(token); err != nil {
@@ -245,6 +263,7 @@ func TestRecoverAfterIssuerOutageWithSameKid(t *testing.T) { // TC-AUTH-12 (outa
 func TestRecoverAfterIssuerOutageWithRotatedKid(t *testing.T) {
 	issuer := newOutageIssuer(t, "rotated")
 	val := newOutageValidator(t, issuer, nil)
+	waitReady(t, val)
 
 	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
 		t.Fatalf("pre-outage valid token rejected: %v", err)
@@ -273,6 +292,7 @@ func TestRecoverAfterIssuerOutageWithRotatedKid(t *testing.T) {
 func TestRecoverAfterStableKidReprovision(t *testing.T) {
 	issuer := newOutageIssuer(t, "reprovision")
 	val := newOutageValidator(t, issuer, nil) // interval 1h: only on-demand recovery can work
+	waitReady(t, val)
 
 	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
 		t.Fatalf("pre-outage valid token rejected: %v", err)
@@ -298,6 +318,7 @@ func TestRecoverAfterStableKidReprovision(t *testing.T) {
 func TestSignatureFailureOnCachedKidTriggersRefresh(t *testing.T) {
 	issuer := newOutageIssuer(t, "swap")
 	val := newOutageValidator(t, issuer, nil)
+	waitReady(t, val)
 
 	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
 		t.Fatalf("pre-outage valid token rejected: %v", err)
@@ -360,6 +381,7 @@ func TestUnreadyValidatorRecoversAfterIssuerOutage(t *testing.T) {
 func TestCooldownGuardsSignatureFailureRefreshes(t *testing.T) {
 	issuer := newOutageIssuer(t, "storm")
 	val := newOutageValidator(t, issuer, nil) // cooldown 500ms
+	waitReady(t, val)
 
 	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
 		t.Fatalf("pre-outage valid token rejected: %v", err)
@@ -400,6 +422,7 @@ func TestCooldownGuardsSignatureFailureRefreshes(t *testing.T) {
 func TestOutageFetchesBoundedWhileIssuerDown(t *testing.T) {
 	issuer := newOutageIssuer(t, "outage-storm")
 	val := newOutageValidator(t, issuer, nil) // cooldown 500ms
+	waitReady(t, val)
 
 	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
 		t.Fatalf("pre-outage valid token rejected: %v", err)
@@ -454,6 +477,7 @@ func TestSameKidReprovisionWithinCooldownNoPriorRefresh(t *testing.T) {
 		o.JWKSRefreshInterval = time.Hour          // no recovery from the loop
 		o.JWKSMinRefreshCooldown = 2 * time.Second // armed by the startup fetch
 	})
+	waitReady(t, val)
 
 	oldKID := issuer.kid
 	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
@@ -509,6 +533,7 @@ func TestStaleWaiverKeepsSignatureFailureRefetchesBounded(t *testing.T) {
 		o.JWKSRefreshInterval = time.Hour
 		o.JWKSMinRefreshCooldown = 2 * time.Second
 	})
+	waitReady(t, val)
 
 	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
 		t.Fatalf("pre-outage valid token rejected: %v", err)
@@ -551,6 +576,7 @@ func TestStaleWaiverKeepsSignatureFailureRefetchesBounded(t *testing.T) {
 func TestHangingFetchDoesNotStallValidation(t *testing.T) {
 	issuer := newOutageIssuer(t, "hang")
 	val := newOutageValidator(t, issuer, nil) // cooldown 500ms, fetch timeout 2s
+	waitReady(t, val)
 
 	if _, err := val.ParseAndValidate(issuer.Token(15*time.Minute, "")); err != nil {
 		t.Fatalf("pre-outage valid token rejected: %v", err)
