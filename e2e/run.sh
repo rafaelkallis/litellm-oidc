@@ -313,25 +313,67 @@ if [[ -n "$LOAD_TOKEN" ]]; then
   fi
 fi
 
+# Pre-build the loadgen image BEFORE the timed runs. On a cold cache
+# `compose run` would otherwise build the image and print BuildKit progress
+# to stdout, which `tee` used to capture into the JSON report (jq parse
+# error: "Invalid numeric literal"). Building here keeps run A's stdout pure
+# loadgen JSON.
+echo "-- pre-build loadgen image --"
+LOADGEN_READY=0
+if $COMPOSE build loadgen >"$REPORT_DIR/loadgen-build.log" 2>&1; then
+  record PASS "loadgen-build"
+  LOADGEN_READY=1
+else
+  record FAIL "loadgen-build" "see $REPORT_DIR/loadgen-build.log"
+fi
+
+run_loadgen() { # run_loadgen <label> <url> <json-file>
+  local label="$1" url="$2" out="$3"
+  # stdout is the loadgen JSON; stderr (compose progress) goes to a log so
+  # it can never contaminate the report. Only a short summary is echoed.
+  if ! $COMPOSE run --rm loadgen "${LOAD_ARGS[@]}" -url "$url" -auth "$AUTH" \
+       >"$out" 2>"${out%.json}.log"; then
+    record FAIL "loadgen-$label" "loadgen exited non-zero (see ${out%.json}.log)"
+    return 1
+  fi
+  # Fail fast on non-JSON output instead of letting the Python report crash
+  # later with a JSONDecodeError.
+  if ! jq -e . "$out" >/dev/null 2>&1; then
+    record FAIL "loadgen-$label-json-valid" "not valid JSON (see ${out%.json}.log)"
+    return 1
+  fi
+  record PASS "loadgen-$label-json-valid"
+  echo "  $label: $(jq -r '"\(.requests) req, \(.errors) errors, \(.throughput_rps | floor) rps"' "$out")"
+  return 0
+}
+
+BASE_JSON_OK=0
+COMP_JSON_OK=0
 echo "-- run A: direct to mocklitellm (baseline) --"
-$COMPOSE run --rm loadgen "${LOAD_ARGS[@]}" \
-  -url http://mocklitellm:9092/v1/chat/completions -auth "$AUTH" \
-  | tee "$REPORT_DIR/load-baseline.json"
+if [[ "$LOADGEN_READY" == "1" ]] && \
+   run_loadgen baseline http://mocklitellm:9092/v1/chat/completions "$REPORT_DIR/load-baseline.json"; then
+  BASE_JSON_OK=1
+fi
 echo "-- run B: through the companion --"
-$COMPOSE run --rm loadgen "${LOAD_ARGS[@]}" \
-  -url http://companion:8080/v1/chat/completions -auth "$AUTH" \
-  | tee "$REPORT_DIR/load-companion.json"
+if [[ "$LOADGEN_READY" == "1" ]] && \
+   run_loadgen companion http://companion:8080/v1/chat/completions "$REPORT_DIR/load-companion.json"; then
+  COMP_JSON_OK=1
+fi
 
 # The overhead comparison is only meaningful if BOTH runs served 200s end
 # to end; a 401/5xx run measures rejections, not proxy overhead.
-B_STATUS_OK="$(jq '.statuses["200"] // 0' "$REPORT_DIR/load-baseline.json")"
-B_STATUS_BAD="$(jq '[.statuses | to_entries[] | select(.key != "200") | .value] | add // 0' "$REPORT_DIR/load-baseline.json")"
-C_STATUS_OK="$(jq '.statuses["200"] // 0' "$REPORT_DIR/load-companion.json")"
-C_STATUS_BAD="$(jq '[.statuses | to_entries[] | select(.key != "200") | .value] | add // 0' "$REPORT_DIR/load-companion.json")"
-if [[ "$B_STATUS_BAD" == "0" && "$C_STATUS_BAD" == "0" && "$B_STATUS_OK" -gt 0 && "$C_STATUS_OK" -gt 0 ]]; then
-  record PASS "load-all-200" "baseline=$B_STATUS_OK companion=$C_STATUS_OK"
+if [[ "$BASE_JSON_OK" == "1" && "$COMP_JSON_OK" == "1" ]]; then
+  B_STATUS_OK="$(jq '.statuses["200"] // 0' "$REPORT_DIR/load-baseline.json")"
+  B_STATUS_BAD="$(jq '[.statuses | to_entries[] | select(.key != "200") | .value] | add // 0' "$REPORT_DIR/load-baseline.json")"
+  C_STATUS_OK="$(jq '.statuses["200"] // 0' "$REPORT_DIR/load-companion.json")"
+  C_STATUS_BAD="$(jq '[.statuses | to_entries[] | select(.key != "200") | .value] | add // 0' "$REPORT_DIR/load-companion.json")"
+  if [[ "$B_STATUS_BAD" == "0" && "$C_STATUS_BAD" == "0" && "$B_STATUS_OK" -gt 0 && "$C_STATUS_OK" -gt 0 ]]; then
+    record PASS "load-all-200" "baseline=$B_STATUS_OK companion=$C_STATUS_OK"
+  else
+    record FAIL "load-all-200" "baseline ok=$B_STATUS_OK bad=$B_STATUS_BAD; companion ok=$C_STATUS_OK bad=$C_STATUS_BAD"
+  fi
 else
-  record FAIL "load-all-200" "baseline ok=$B_STATUS_OK bad=$B_STATUS_BAD; companion ok=$C_STATUS_OK bad=$C_STATUS_BAD"
+  record FAIL "load-all-200" "loadgen report missing or invalid"
 fi
 
 RSS_LINE="$(docker stats --no-stream --format '{{.MemUsage}}' "$($COMPOSE ps -q companion)" 2>/dev/null || echo unknown)"
@@ -339,28 +381,50 @@ RSS_MIB="$(echo "$RSS_LINE" | grep -oE '^[0-9.]+[KMG]iB' | head -1)"
 echo "companion RSS during/after load: $RSS_LINE"
 echo "$RSS_LINE" > "$REPORT_DIR/companion-rss.txt"
 
-# Derive overhead = companion percentiles minus baseline percentiles.
-python3 - "$REPORT_DIR/load-baseline.json" "$REPORT_DIR/load-companion.json" "$REPORT_DIR/companion-rss.txt" <<'PYEOF' | tee "$REPORT_DIR/overhead.txt"
+# Derive overhead = companion percentiles minus baseline percentiles. The
+# report always prints both BUDGET verdict lines, even when a loadgen report
+# is missing/invalid, and exits non-zero on any budget violation.
+python3 - "$REPORT_DIR/load-baseline.json" "$REPORT_DIR/load-companion.json" "$REPORT_DIR/companion-rss.txt" > "$REPORT_DIR/overhead.txt" 2> "$REPORT_DIR/overhead.err" <<'PYEOF'
 import json, re, sys
 
 def load(path):
-    with open(path) as f:
-        d = json.load(f)
-    lat = d.get("latency_ms", {})
-    return lat, d
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"cannot parse {path}: {e}", file=sys.stderr)
+        return None
 
-base, braw = load(sys.argv[1])
-comp, craw = load(sys.argv[2])
+def latency(d):
+    return (d or {}).get("latency_ms") or {}
 
-print(f"baseline  : {braw.get('requests')} req, {braw.get('errors')} errors, {braw.get('throughput_rps'):.0f} rps, "
-      f"p50={base.get('p50')}ms p95={base.get('p95')}ms p99={base.get('p99')}ms")
-print(f"companion : {craw.get('requests')} req, {craw.get('errors')} errors, {craw.get('throughput_rps'):.0f} rps, "
-      f"p50={comp.get('p50')}ms p95={comp.get('p95')}ms p99={comp.get('p99')}ms")
-for p in ("p50", "p95", "p99"):
-    if base.get(p) is not None and comp.get(p) is not None:
-        print(f"overhead {p}: {comp[p]-base[p]:+.2f} ms")
+def fmt(v, spec=".2f"):
+    return "n/a" if v is None else format(v, spec)
 
-rss_line = open(sys.argv[3]).read().strip()
+def summary(name, d):
+    if d is None:
+        print(f"{name}: unavailable (report missing or not JSON)")
+        return
+    lat = latency(d)
+    print(f"{name}: {d.get('requests')} req, {d.get('errors')} errors, "
+          f"{fmt(d.get('throughput_rps'), '.0f')} rps, "
+          f"p50={fmt(lat.get('p50'))}ms p95={fmt(lat.get('p95'))}ms p99={fmt(lat.get('p99'))}ms")
+
+base = load(sys.argv[1])
+comp = load(sys.argv[2])
+summary("baseline ", base)
+summary("companion", comp)
+
+if base is not None and comp is not None:
+    bl, cl = latency(base), latency(comp)
+    for p in ("p50", "p95", "p99"):
+        if bl.get(p) is not None and cl.get(p) is not None:
+            print(f"overhead {p}: {cl[p]-bl[p]:+.2f} ms")
+
+try:
+    rss_line = open(sys.argv[3]).read().strip()
+except OSError:
+    rss_line = ""
 m = re.match(r"([0-9.]+)([KMGT])iB", rss_line)
 rss_mib = None
 if m:
@@ -370,13 +434,36 @@ if m:
 else:
     print(f"companion RSS: unparseable ({rss_line!r})")
 
-# Budget verdicts (targets from tests.md TC-NFR-01).
-if comp.get("p99") is not None and base.get("p99") is not None:
-    ov = comp["p99"] - base["p99"]
-    print(f"BUDGET overhead-p99<5ms : {'PASS' if ov < 5 else 'FAIL'} ({ov:+.2f} ms)")
+# Budget verdicts (targets from tests.md TC-NFR-01). Both lines always print.
+failed = False
+base_p99 = latency(base).get("p99") if base is not None else None
+comp_p99 = latency(comp).get("p99") if comp is not None else None
+if base_p99 is not None and comp_p99 is not None:
+    ov = comp_p99 - base_p99
+    ok = ov < 5
+    print(f"BUDGET overhead-p99<5ms : {'PASS' if ok else 'FAIL'} ({ov:+.2f} ms)")
+    failed = failed or not ok
+else:
+    print("BUDGET overhead-p99<5ms : FAIL (latency data missing)")
+    failed = True
+
 if rss_mib is not None:
-    print(f"BUDGET rss<30MiB        : {'PASS' if rss_mib < 30 else 'FAIL'} ({rss_mib:.2f} MiB)")
+    ok = rss_mib < 30
+    print(f"BUDGET rss<30MiB        : {'PASS' if ok else 'FAIL'} ({rss_mib:.2f} MiB)")
+    failed = failed or not ok
+else:
+    print(f"BUDGET rss<30MiB        : FAIL (unparseable: {rss_line!r})")
+    failed = True
+
+sys.exit(1 if failed else 0)
 PYEOF
+BUDGET_RC=$?
+cat "$REPORT_DIR/overhead.txt"
+if [[ "$BUDGET_RC" -ne 0 ]]; then
+  record FAIL "nfr-budget" "violated or report unavailable (rc=$BUDGET_RC; see $REPORT_DIR/overhead.err)"
+else
+  record PASS "nfr-budget"
+fi
 fi # --skip-loadgen
 
 # ---------------------------------------------------------------- teardown --
