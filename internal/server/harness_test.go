@@ -224,12 +224,16 @@ func buildRuntimeConfig(c *config.Config, validator *oidc.Validator) *server.Run
 	return &server.RuntimeConfig{
 		Validator: validator,
 		Headers: headers.New(headers.Options{
-			StripPrefixes:   c.Headers.StripPrefixes,
-			EndUserIDHeader: c.Headers.EndUserIDHeader,
-			MetadataHeader:  c.Headers.MetadataHeader,
-			TagsHeader:      c.Headers.TagsHeader,
-			TraceIDHeader:   c.Headers.TraceIDHeader,
-			TagFormat:       c.Headers.TagFormat,
+			StripPrefixes:                c.Headers.StripPrefixes,
+			EndUserIDHeader:              c.Headers.EndUserIDHeader,
+			MetadataHeader:               c.Headers.MetadataHeader,
+			TagsHeader:                   c.Headers.TagsHeader,
+			TraceIDHeader:                c.Headers.TraceIDHeader,
+			TagFormat:                    c.Headers.TagFormat,
+			Governance:                   governanceOptions(c.Headers.Governance),
+			EnableMessageRedactionHeader: c.Headers.Governance.EnableMessageRedactionHeader,
+			TimeoutHeader:                c.Headers.Governance.TimeoutHeader,
+			NumRetriesHeader:             c.Headers.Governance.NumRetriesHeader,
 		}, c.LiteLLM.ServiceAPIKey, nil),
 		BodyPolicy: policy,
 		MappingOptions: mapping.Options{
@@ -249,6 +253,30 @@ func buildRuntimeConfig(c *config.Config, validator *oidc.Validator) *server.Run
 		TagFormat:         c.Headers.TagFormat,
 		TraceIDHeaderName: c.Headers.TraceIDHeader,
 	}
+}
+
+// governanceOptions mirrors cmd/companion/main.go's config conversion.
+func governanceOptions(g config.Governance) headers.Governance {
+	if !g.Enabled {
+		return headers.Governance{}
+	}
+	var out headers.Governance
+	if g.MessageRedaction {
+		enabled := true
+		out.EnableMessageRedaction = &enabled
+	}
+	seconds, ok, err := g.TimeoutSeconds()
+	if err != nil {
+		panic("harness: invalid governance timeout: " + err.Error())
+	}
+	if ok {
+		out.Timeout = seconds
+	}
+	if g.NumRetries > 0 {
+		retries := g.NumRetries
+		out.NumRetries = &retries
+	}
+	return out
 }
 
 // testLogger returns a quiet logger for the validator (tests assert via

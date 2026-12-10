@@ -166,12 +166,16 @@ func buildRuntimeConfig(c *config.Config, validator *oidc.Validator, logger *slo
 	return &server.RuntimeConfig{
 		Validator: validator,
 		Headers: headers.New(headers.Options{
-			StripPrefixes:   c.Headers.StripPrefixes,
-			EndUserIDHeader: c.Headers.EndUserIDHeader,
-			MetadataHeader:  c.Headers.MetadataHeader,
-			TagsHeader:      c.Headers.TagsHeader,
-			TraceIDHeader:   c.Headers.TraceIDHeader,
-			TagFormat:       c.Headers.TagFormat,
+			StripPrefixes:                c.Headers.StripPrefixes,
+			EndUserIDHeader:              c.Headers.EndUserIDHeader,
+			MetadataHeader:               c.Headers.MetadataHeader,
+			TagsHeader:                   c.Headers.TagsHeader,
+			TraceIDHeader:                c.Headers.TraceIDHeader,
+			TagFormat:                    c.Headers.TagFormat,
+			Governance:                   governanceOptions(c.Headers.Governance),
+			EnableMessageRedactionHeader: c.Headers.Governance.EnableMessageRedactionHeader,
+			TimeoutHeader:                c.Headers.Governance.TimeoutHeader,
+			NumRetriesHeader:             c.Headers.Governance.NumRetriesHeader,
 		}, c.LiteLLM.ServiceAPIKey, logger),
 		BodyPolicy: policy,
 		MappingOptions: mapping.Options{
@@ -191,6 +195,34 @@ func buildRuntimeConfig(c *config.Config, validator *oidc.Validator, logger *slo
 		TagFormat:         c.Headers.TagFormat,
 		TraceIDHeaderName: c.Headers.TraceIDHeader,
 	}
+}
+
+// governanceOptions converts the config governance block into the headers
+// processor's per-request injection options. The master switch wins: when
+// disabled the zero Governance emits nothing, so behavior is identical to a
+// configuration without the block. A validated config cannot fail the timeout
+// conversion; panic rather than silently dropping a configured header.
+func governanceOptions(g config.Governance) headers.Governance {
+	if !g.Enabled {
+		return headers.Governance{}
+	}
+	var out headers.Governance
+	if g.MessageRedaction {
+		enabled := true
+		out.EnableMessageRedaction = &enabled
+	}
+	seconds, ok, err := g.TimeoutSeconds()
+	if err != nil {
+		panic("companion: invalid governance timeout: " + err.Error())
+	}
+	if ok {
+		out.Timeout = seconds
+	}
+	if g.NumRetries > 0 {
+		retries := g.NumRetries
+		out.NumRetries = &retries
+	}
+	return out
 }
 
 // newLogger builds the process logger from the configured level. Unknown

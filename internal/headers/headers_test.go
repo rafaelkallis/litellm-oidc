@@ -412,6 +412,28 @@ func TestGovernanceHeaderNameOverrides(t *testing.T) {
 	}
 }
 
+// TC-HDR-07: only the governance values that are configured are injected; a
+// partially configured block must not emit the unset headers.
+func TestGovernanceHeadersOnlyConfiguredOnesInjected(t *testing.T) {
+	p := newProcessor(t, func(o *Options) {
+		o.Governance = Governance{Timeout: "120"}
+	})
+	header := http.Header{}
+	p.InjectPhase(header, fullIdentity())
+
+	if got := header.Get("X-Litellm-Timeout"); got != "120" {
+		t.Errorf("timeout header = %q, want %q", got, "120")
+	}
+	for _, name := range []string{
+		"X-Litellm-Enable-Message-Redaction",
+		"X-Litellm-Num-Retries",
+	} {
+		if got := header.Get(name); got != "" {
+			t.Errorf("governance header %s set without configuration: %q", name, got)
+		}
+	}
+}
+
 func TestMetadataSizeGuardDropsEmailFirstThenAuthSub(t *testing.T) {
 	// Build an identity whose full metadata exceeds 1900 bytes and
 	// where dropping both email and auth_sub is required to fit (each
