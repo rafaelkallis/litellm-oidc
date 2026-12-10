@@ -4,7 +4,7 @@ GO ?= go
 BINARY := litellm-oidc
 DOCKER_IMAGE := litellm-oidc
 GOLANG_DOCKER_IMAGE := golang:1.26-alpine
-GOLANGCI_LINT_VERSION := v2.1.6
+GOLANGCI_LINT_VERSION := v2.13.2
 
 .PHONY: build test fmt vet lint run docker-build docker-test compose-up compose-down clean
 
