@@ -92,14 +92,48 @@ func TestForwardReusesUpstreamConnections(t *testing.T) {
 }
 
 // TestForwardPoolsUnderConcurrentBursts checks the pool survives a
-// concurrency spike: a burst of 60 in-flight requests is followed by a
-// second identical burst. The second burst must be served almost entirely
-// from the idle pool (few new connects), which is only possible when
-// MaxIdleConnsPerHost is large enough to retain the burst's connections.
-// With DefaultTransport's PerHost=2 the second burst would re-connect for
-// ~all 60 requests.
+// concurrency spike: after a warm burst has filled the idle pool with one
+// connection per in-flight request, a second identical burst must be served
+// entirely from those pooled connections (no new TCP connects), which is
+// only possible when MaxIdleConnsPerHost is large enough to retain the
+// burst's connections. With DefaultTransport's PerHost=2 the second burst
+// would re-connect for ~all 60 requests.
+//
+// The warm-up is synchronized on purpose. The mock upstream holds every warm
+// request until all burstSize of them have arrived, so exactly burstSize
+// connections are open simultaneously and are all handed back to the idle
+// pool. Merely launching a burst does NOT guarantee that: how many of its
+// requests are actually in flight at the same time depends on the scheduler,
+// so under load the warm burst could peak at far fewer than burstSize
+// connections (observed 18-60 with -race), leaving a smaller idle pool and
+// forcing the measured burst to dial the shortfall (observed 14-31 connects).
+// That scheduling dependence was the flake; the barrier removes it.
+//
+// No post-burst sleep is needed: the transport returns a connection to its
+// idle pool (tryPutIdleConn) before the response body's Read reports EOF, so
+// by the time Forward returns every connection is already pooled.
 func TestForwardPoolsUnderConcurrentBursts(t *testing.T) {
+	const (
+		burstSize      = 60
+		maxNewConnects = 10
+	)
+
+	var warmPhase atomic.Bool
+	var arrived atomic.Int32
+	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Warm-up barrier: block until all burstSize warm requests are in
+		// flight, guaranteeing that many concurrent connections. The timeout
+		// only guards against a hung dial; it is never reached in practice.
+		if warmPhase.Load() {
+			if arrived.Add(1) == burstSize {
+				close(release)
+			}
+			select {
+			case <-release:
+			case <-time.After(30 * time.Second):
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"choices":[]}`)
 	}))
@@ -110,35 +144,9 @@ func TestForwardPoolsUnderConcurrentBursts(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	burst := func() {
+	burst := func(ctx context.Context) {
 		var wg sync.WaitGroup
-		for i := 0; i < 60; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-					strings.NewReader(`{"messages":[]}`))
-				rec := httptest.NewRecorder()
-				p.Forward(rec, req)
-				if rec.Code != http.StatusOK {
-					t.Errorf("burst request: status %d, want 200", rec.Code)
-				}
-			}()
-		}
-		wg.Wait()
-		// Give the transport a moment to hand the closed-response conns back
-		// to the idle pool before counting.
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	var connects int32
-	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-		ConnectDone: func(_, _ string, _ error) { atomic.AddInt32(&connects, 1) },
-	})
-
-	traceRequests := func() {
-		var wg sync.WaitGroup
-		for i := 0; i < 60; i++ {
+		for i := 0; i < burstSize; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -147,17 +155,31 @@ func TestForwardPoolsUnderConcurrentBursts(t *testing.T) {
 				rec := httptest.NewRecorder()
 				p.Forward(rec, req)
 				if rec.Code != http.StatusOK {
-					t.Errorf("traced request: status %d, want 200", rec.Code)
+					t.Errorf("burst request: status %d, want 200", rec.Code)
 				}
 			}()
 		}
 		wg.Wait()
-		time.Sleep(100 * time.Millisecond)
 	}
 
-	burst()         // warm the pool (untraced; its connects don't count)
-	traceRequests() // second wave: should ride the pooled connections
-	if got := atomic.LoadInt32(&connects); got > 10 {
-		t.Errorf("got %d new TCP connects for a 60-request wave after a warm burst, want <=10 (pool not retaining connections)", got)
+	// Warm the pool (untraced; its connects don't count). The barrier above
+	// makes this deterministic: burstSize simultaneous connections are
+	// established and then returned to the idle pool.
+	warmPhase.Store(true)
+	burst(context.Background())
+	warmPhase.Store(false)
+
+	// Second wave: every request should ride a pooled connection, so no new
+	// TCP connects are expected. The bound tolerates a little transport
+	// housekeeping while still going red if pooling regressed (PerHost=2
+	// would dial for ~58 of the 60 requests).
+	var connects int32
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		ConnectDone: func(_, _ string, _ error) { atomic.AddInt32(&connects, 1) },
+	})
+	burst(ctx)
+	if got := atomic.LoadInt32(&connects); got > maxNewConnects {
+		t.Errorf("got %d new TCP connects for a %d-request wave after a warm burst, want <=%d (pool not retaining connections)",
+			got, burstSize, maxNewConnects)
 	}
 }
