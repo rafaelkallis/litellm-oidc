@@ -113,6 +113,11 @@ jobs:
     name: merge manifest + cosign sign
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Wait for EVERY matrix leg: the manifest list is assembled from the
+    # per-arch digest artifacts uploaded by `build`. Without this dependency
+    # the job races the build, downloads zero artifacts and fails in
+    # "Create manifest list and push tags" (empty working directory).
+    needs: build
     permissions:
       contents: read
       packages: write
