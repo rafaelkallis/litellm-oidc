@@ -71,13 +71,18 @@ func (o *outageIssuer) listen() {
 	if err != nil {
 		o.t.Fatalf("outage issuer listen on %s: %v", addr, err)
 	}
+	// The Serve goroutine gets the listener and server as locals so it never
+	// reads the mutable o.ln/o.srv fields concurrently with a later restart
+	// overwriting them. The fields themselves are published under mu so Stop
+	// can snapshot them without racing the restart.
+	srv := &http.Server{Handler: o.mux, ReadHeaderTimeout: 2 * time.Second}
 	o.mu.Lock()
 	o.addr = ln.Addr().String()
 	o.up = true
-	o.mu.Unlock()
 	o.ln = ln
-	o.srv = &http.Server{Handler: o.mux, ReadHeaderTimeout: 2 * time.Second}
-	go func() { _ = o.srv.Serve(ln) }()
+	o.srv = srv
+	o.mu.Unlock()
+	go func() { _ = srv.Serve(ln) }()
 }
 
 // URL is the issuer's base URL. Constant across stop/start cycles.
@@ -92,14 +97,16 @@ func (o *outageIssuer) URL() string {
 func (o *outageIssuer) Stop() {
 	o.mu.Lock()
 	up := o.up
+	ln := o.ln
+	srv := o.srv
 	o.mu.Unlock()
 	if !up {
 		return
 	}
-	_ = o.ln.Close()
+	_ = ln.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = o.srv.Shutdown(ctx)
+	_ = srv.Shutdown(ctx)
 	o.mu.Lock()
 	o.up = false
 	o.mu.Unlock()
