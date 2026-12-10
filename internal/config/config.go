@@ -105,10 +105,13 @@ type Governance struct {
 	Enabled bool `yaml:"enabled"`
 	// MessageRedaction, when true, sends the redaction header with value
 	// "true" (LiteLLM enables per-request message redaction for that value).
+	// False or omitted emits no redaction header.
 	MessageRedaction bool `yaml:"message_redaction"`
 	// Timeout is a duration string ("300s", "5m") or a raw number of
 	// seconds ("300", "0.5"). It is emitted as the seconds value LiteLLM
-	// expects; empty means "not configured" (no header).
+	// expects. Empty or a normalized zero ("0", "0s", "0.0") means "not
+	// configured" (no header). Negative, non-finite and unparsable values
+	// are rejected by Validate.
 	Timeout string `yaml:"timeout"`
 	// NumRetries is emitted only when greater than zero; zero means "not
 	// configured" (no header).
@@ -123,7 +126,9 @@ type Governance struct {
 // TimeoutSeconds renders Governance.Timeout as the decimal number of seconds
 // LiteLLM expects for x-litellm-timeout (a float, e.g. "300" or "0.5"). A
 // duration string ("300s") is converted to seconds; a bare number is taken as
-// seconds as-is. ok is false when Timeout is empty (not configured).
+// seconds as-is. ok is false when Timeout is empty or normalizes to zero
+// ("0", "0s", "0.0"): zero means "not configured", so no header is emitted.
+// Negative, non-finite and unparsable values are errors.
 func (g Governance) TimeoutSeconds() (seconds string, ok bool, err error) {
 	raw := strings.TrimSpace(g.Timeout)
 	if raw == "" {
@@ -133,6 +138,9 @@ func (g Governance) TimeoutSeconds() (seconds string, ok bool, err error) {
 		if d < 0 {
 			return "", false, fmt.Errorf("must be non-negative, got %q", g.Timeout)
 		}
+		if d == 0 {
+			return "", false, nil
+		}
 		return strconv.FormatFloat(d.Seconds(), 'f', -1, 64), true, nil
 	}
 	f, ferr := strconv.ParseFloat(raw, 64)
@@ -141,6 +149,9 @@ func (g Governance) TimeoutSeconds() (seconds string, ok bool, err error) {
 	}
 	if f < 0 {
 		return "", false, fmt.Errorf("must be non-negative, got %q", g.Timeout)
+	}
+	if f == 0 {
+		return "", false, nil
 	}
 	return strconv.FormatFloat(f, 'f', -1, 64), true, nil
 }

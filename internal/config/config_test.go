@@ -575,7 +575,10 @@ func TestGovernanceTimeoutSeconds(t *testing.T) {
 		{"0.5s", "0.5", true, false},
 		{"300", "300", true, false},
 		{"0.25", "0.25", true, false},
-		{"0", "0", true, false},
+		{"0", "", false, false},
+		{"0s", "", false, false},
+		{"0.0", "", false, false},
+		{"0.0s", "", false, false},
 		{"soon", "", false, true},
 		{"-5s", "", false, true},
 		{"-1", "", false, true},
@@ -591,6 +594,54 @@ func TestGovernanceTimeoutSeconds(t *testing.T) {
 		if ok != tc.wantOK || got != tc.want {
 			t.Errorf("TimeoutSeconds(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.wantOK)
 		}
+	}
+}
+
+// TC-HDR-07 config side: a normalized zero timeout ("0", "0s", "0.0") is
+// accepted as "not configured" rather than rejected, while positive values
+// still normalize to the seconds LiteLLM expects.
+func TestLoadGovernanceZeroTimeoutIsUnset(t *testing.T) {
+	setenv(t, map[string]string{"LITELLM_SERVICE_API_KEY": "test-k"})
+
+	for _, timeout := range []string{"0", "0s", "0.0"} {
+		t.Run("zero "+timeout, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, minimalYAML+`
+headers:
+  governance:
+    enabled: true
+    timeout: "`+timeout+`"
+`))
+			if err != nil {
+				t.Fatalf("Load(%q): %v, want accepted as unset", timeout, err)
+			}
+			seconds, ok, err := cfg.Headers.Governance.TimeoutSeconds()
+			if err != nil || ok || seconds != "" {
+				t.Errorf("TimeoutSeconds() = %q, %v, %v; want \"\", false, nil", seconds, ok, err)
+			}
+		})
+	}
+
+	for in, want := range map[string]string{
+		"300s": "300",
+		"5m":   "300",
+		"300":  "300",
+		"0.5":  "0.5",
+	} {
+		t.Run("positive "+in, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, minimalYAML+`
+headers:
+  governance:
+    enabled: true
+    timeout: "`+in+`"
+`))
+			if err != nil {
+				t.Fatalf("Load(%q): %v", in, err)
+			}
+			seconds, ok, err := cfg.Headers.Governance.TimeoutSeconds()
+			if err != nil || !ok || seconds != want {
+				t.Errorf("TimeoutSeconds() = %q, %v, %v; want %q, true, nil", seconds, ok, err, want)
+			}
+		})
 	}
 }
 

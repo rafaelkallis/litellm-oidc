@@ -77,6 +77,37 @@ func TestTCHdr07GovernanceHeadersEnabled(t *testing.T) {
 	}
 }
 
+// TC-HDR-07 (zero timeout): a normalized zero timeout ("0", "0s", "0.0") means
+// "not configured", so no x-litellm-timeout header is emitted; a positive
+// timeout is still normalized to LiteLLM seconds.
+func TestTCHdr07GovernanceZeroTimeoutUnset(t *testing.T) {
+	for _, timeout := range []string{"0", "0s", "0.0"} {
+		t.Run("zero "+timeout, func(t *testing.T) {
+			h := newHarness(t, withGovernance(`  governance:
+    enabled: true
+    timeout: "`+timeout+`"
+`))
+			h.waitReady()
+			got := h.governanceRequest(t)
+			if v := got.Header.Get("X-Litellm-Timeout"); v != "" {
+				t.Errorf("upstream X-Litellm-Timeout = %q, want absent for zero timeout %q", v, timeout)
+			}
+		})
+	}
+
+	t.Run("positive 300s", func(t *testing.T) {
+		h := newHarness(t, withGovernance(`  governance:
+    enabled: true
+    timeout: "300s"
+`))
+		h.waitReady()
+		got := h.governanceRequest(t)
+		if v := got.Header.Get("X-Litellm-Timeout"); v != "300" {
+			t.Errorf("upstream X-Litellm-Timeout = %q, want %q", v, "300")
+		}
+	})
+}
+
 // TC-HDR-07 (disabled): the master switch wins over populated values, and an
 // omitted governance block is off as well — no governance header is emitted.
 func TestTCHdr07GovernanceHeadersDisabled(t *testing.T) {
