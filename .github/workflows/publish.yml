@@ -186,12 +186,48 @@ jobs:
         run: cosign sign --yes "${{ env.REGISTRY_IMAGE }}@${{ steps.digest.outputs.digest }}"
 
       - name: Verify signature
+        # GHCR does not implement the OCI referrers API, so cosign v3 falls
+        # back to the sha256-<digest>.sig tag to discover the signature
+        # bundle. That tag is not visible to readers immediately after the
+        # sign step pushes it (eventual consistency), which made a single
+        # verify fail intermittently with "no signatures found". Retry only
+        # that condition with bounded backoff; every other verification
+        # error (bad identity, bad issuer, missing cert, transparency log
+        # failure) fails immediately. Verification strictness is unchanged.
         run: |
-          cosign verify "${{ env.REGISTRY_IMAGE }}@${{ steps.digest.outputs.digest }}" \
-            --certificate-identity-regexp \
-              "^https://github.com/${{ github.repository }}/" \
-            --certificate-oidc-issuer \
-              https://token.actions.githubusercontent.com
+          set -uo pipefail
+          image="${{ env.REGISTRY_IMAGE }}@${{ steps.digest.outputs.digest }}"
+          delays=(5 10 20 30 30)
+          attempts=$(( ${#delays[@]} + 1 ))
+          for ((i = 1; i <= attempts; i++)); do
+            echo "cosign verify attempt ${i}/${attempts}"
+            err="$(mktemp)"
+            if cosign verify "$image" \
+                 --certificate-identity-regexp \
+                   "^https://github.com/${{ github.repository }}/" \
+                 --certificate-oidc-issuer \
+                   https://token.actions.githubusercontent.com 2>"$err"; then
+              echo "signature verified on attempt ${i}"
+              rm -f "$err"
+              exit 0
+            else
+              status=$?
+              cat "$err" >&2
+              if ! grep -qi 'no signatures found' "$err"; then
+                echo "verify failed for a reason other than signature propagation; not retrying" >&2
+                rm -f "$err"
+                exit "$status"
+              fi
+              rm -f "$err"
+              if (( i == attempts )); then
+                echo "signature still not visible after ${attempts} attempts; giving up" >&2
+                exit "$status"
+              fi
+              delay="${delays[$((i - 1))]}"
+              echo "signature not visible yet (propagation lag); retrying in ${delay}s"
+              sleep "$delay"
+            fi
+          done
 
   scan:
     name: trivy scan (report-only)
