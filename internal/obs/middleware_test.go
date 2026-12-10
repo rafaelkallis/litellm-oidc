@@ -229,6 +229,34 @@ func TestMiddlewareActiveStreamsLifecycle(t *testing.T) {
 	}
 }
 
+// waitForActiveStreams polls the metrics endpoint until active_streams reads
+// want, failing the test if timeout elapses first. The middleware decrements
+// the gauge on the server's handler goroutine only after ServeHTTP returns,
+// which is after a handler's own "returning" signal: a scrape issued on that
+// signal can legitimately still observe the stream as active. Polling bounds
+// that test-side race without weakening the assertion — a gauge that never
+// reaches want (a real stream leak) still fails at the deadline.
+func waitForActiveStreams(t *testing.T, scraper *testutil.MetricsScraper, want float64) {
+	t.Helper()
+	const timeout = 2 * time.Second
+	const interval = 10 * time.Millisecond
+	deadline := time.Now().Add(timeout)
+	for {
+		fams, err := scraper.Scrape()
+		if err != nil {
+			t.Fatalf("scrape active_streams: %v", err)
+		}
+		v := sampleValue(t, fams, MetricActiveStreams, nil)
+		if v == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("active_streams = %v after %s, want %v", v, timeout, want)
+		}
+		time.Sleep(interval)
+	}
+}
+
 // TestMiddlewareClientDisconnect proves the active_streams gauge is
 // decremented when a real client hangs up mid-stream over a real socket:
 // the server sees the connection close, cancels the request context, the
@@ -270,14 +298,9 @@ func TestMiddlewareClientDisconnect(t *testing.T) {
 		t.Fatal("handler did not return after client disconnect")
 	}
 
-	// Scrape the metrics endpoint while the server is still up.
-	fams, err := testutil.NewMetricsScraper(metricsSrv.URL + "/metrics").Scrape()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if v := sampleValue(t, fams, MetricActiveStreams, nil); v != 0 {
-		t.Fatalf("active_streams = %v after disconnect, want 0", v)
-	}
+	// Scrape the metrics endpoint while the server is still up, waiting for
+	// the middleware's decrement (which follows the handler's return).
+	waitForActiveStreams(t, testutil.NewMetricsScraper(metricsSrv.URL+"/metrics"), 0)
 }
 
 // TestMiddlewareNonSSENotCountedAsStream checks the gauge only moves for
