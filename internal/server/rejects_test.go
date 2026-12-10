@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rafaelkallis/litellm-oidc/internal/testutil"
 )
@@ -146,5 +147,44 @@ func TestTCAuth02To08HTTPRejections(t *testing.T) {
 			defer resp.Body.Close()
 			assertAuthRejected(t, resp, h.litellm)
 		})
+	}
+}
+
+// TC-MAP-08: with missing_project_policy "reject", a request without an
+// x-project-id header is rejected 400 (mapping.ErrProjectMissing is mapped to
+// StatusBadRequest in server.mappingError) before the upstream is contacted.
+// A positive control with an explicit project header proves the policy only
+// fires when the project is actually missing.
+func TestTCMap08MissingProjectRejectPolicy(t *testing.T) {
+	h := newHarness(t, func(y string) string {
+		return strings.Replace(y,
+			`missing_project_policy: "default"`,
+			`missing_project_policy: "reject"`, 1)
+	})
+	h.waitReady()
+
+	resp, err := h.authedRequest(http.MethodPost, "/v1/chat/completions",
+		`{"model":"gpt-4o","messages":[]}`, "application/json", nil)
+	if err != nil {
+		t.Fatalf("reject-policy request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	assertResponseStatus(t, resp, http.StatusBadRequest)
+	if n := h.litellm.RecordedCount(); n != 0 {
+		t.Errorf("upstream received %d requests, want 0 (missing project must reject before proxying)", n)
+	}
+
+	// Positive control: supplying the project header passes the policy and is
+	// forwarded.
+	resp, err = h.authedRequest(http.MethodPost, "/v1/chat/completions",
+		`{"model":"gpt-4o","messages":[]}`, "application/json",
+		map[string]string{"X-Project-Id": "proj-payments"})
+	if err != nil {
+		t.Fatalf("project-header request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	assertResponseStatus(t, resp, http.StatusOK)
+	if reqs := h.litellm.WaitForRequests(1, 2*time.Second); len(reqs) != 1 {
+		t.Fatalf("upstream received %d requests, want 1", len(reqs))
 	}
 }
