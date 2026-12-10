@@ -140,6 +140,15 @@ func (c *Config) applyDefaults() {
 			"client:{client_id}",
 		}
 	}
+	if c.Headers.Governance.EnableMessageRedactionHeader == "" {
+		c.Headers.Governance.EnableMessageRedactionHeader = "x-litellm-enable-message-redaction"
+	}
+	if c.Headers.Governance.TimeoutHeader == "" {
+		c.Headers.Governance.TimeoutHeader = "x-litellm-timeout"
+	}
+	if c.Headers.Governance.NumRetriesHeader == "" {
+		c.Headers.Governance.NumRetriesHeader = "x-litellm-num-retries"
+	}
 
 	if c.BodyPolicy.MaxJSONBodyBytes == 0 {
 		c.BodyPolicy.MaxJSONBodyBytes = 4 * 1024 * 1024 // 4 MiB
@@ -179,38 +188,45 @@ func (c *Config) resolveServiceAPIKey() error {
 	return fmt.Errorf("litellm service API key is not configured: set the %s environment variable (or the variable named by litellm.service_api_key_env), or provide litellm.service_api_key in the config file", DefaultServiceAPIKeyEnv)
 }
 
-// envNameForField builds the LITELLM_OIDC_<SECTION>_<FIELD> name for a
-// top-level section and its field.
-func envNameForField(section, field string) string {
-	return EnvPrefix + strings.ToUpper(section+"_"+field)
+// applyEnvOverrides walks every scalar/slice/map field of the config and
+// overrides it from the corresponding environment variable when that variable
+// is set to a non-empty value. Nested blocks (e.g. headers.governance) are
+// visited too, producing names like LITELLM_OIDC_HEADERS_GOVERNANCE_ENABLED.
+func applyEnvOverrides(cfg *Config) error {
+	return applyEnvOverridesStruct(reflect.ValueOf(cfg).Elem(), "")
 }
 
-// applyEnvOverrides walks every scalar/slice/map field of the top-level
-// sections and overrides it from the corresponding environment variable when
-// that variable is set to a non-empty value.
-func applyEnvOverrides(cfg *Config) error {
-	cfgValue := reflect.ValueOf(cfg).Elem()
-	for i := 0; i < cfgValue.NumField(); i++ {
-		sectionField := cfgValue.Type().Field(i)
-		section := yamlKey(sectionField)
-		if section == "" || sectionField.Type.Kind() != reflect.Struct {
-			continue
+// applyEnvOverridesStruct walks the fields of v, recursing into nested structs
+// (except Duration, which is scalar-like). prefix is the underscore-joined yaml
+// path of the fields above v; it is empty at the top level.
+func applyEnvOverridesStruct(v reflect.Value, prefix string) error {
+	t := v.Type()
+	for i := 0; i < v.NumField(); i++ {
+		field := t.Field(i)
+		key := yamlKey(field)
+		if key == "" {
+			continue // e.g. ServiceAPIKey (yaml:"-")
 		}
-		sectionValue := cfgValue.Field(i)
-		for j := 0; j < sectionValue.NumField(); j++ {
-			field := sectionValue.Type().Field(j)
-			key := yamlKey(field)
-			if key == "" {
-				continue // e.g. ServiceAPIKey (yaml:"-")
-			}
-			envName := envNameForField(section, key)
-			raw, ok := os.LookupEnv(envName)
-			if !ok || raw == "" {
+		path := key
+		if prefix != "" {
+			path = prefix + "_" + key
+		}
+		fv := v.Field(i)
+		if fv.Kind() == reflect.Struct {
+			if _, isDuration := fv.Interface().(Duration); !isDuration {
+				if err := applyEnvOverridesStruct(fv, path); err != nil {
+					return err
+				}
 				continue
 			}
-			if err := setFromEnv(sectionValue.Field(j), raw); err != nil {
-				return fmt.Errorf("env override %s: %w", envName, err)
-			}
+		}
+		envName := EnvPrefix + strings.ToUpper(path)
+		raw, ok := os.LookupEnv(envName)
+		if !ok || raw == "" {
+			continue
+		}
+		if err := setFromEnv(fv, raw); err != nil {
+			return fmt.Errorf("env override %s: %w", envName, err)
 		}
 	}
 	return nil
@@ -382,6 +398,21 @@ func (c *Config) Validate() error {
 	} {
 		if header == "" {
 			addf("headers.%s must not be empty", name)
+		}
+	}
+	if c.Headers.Governance.NumRetries < 0 {
+		addf("headers.governance.num_retries must be non-negative")
+	}
+	if _, _, err := c.Headers.Governance.TimeoutSeconds(); err != nil {
+		addf("headers.governance.timeout %s", err)
+	}
+	for name, header := range map[string]string{
+		"enable_message_redaction_header": c.Headers.Governance.EnableMessageRedactionHeader,
+		"timeout_header":                  c.Headers.Governance.TimeoutHeader,
+		"num_retries_header":              c.Headers.Governance.NumRetriesHeader,
+	} {
+		if header == "" {
+			addf("headers.governance.%s must not be empty", name)
 		}
 	}
 

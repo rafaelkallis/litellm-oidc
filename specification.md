@@ -153,6 +153,14 @@ headers:
     - "team:{team_id}"
     - "project:{project_id}"
     - "client:{client_id}"
+  governance:                        # optional; off by default (FR-3)
+    enabled: false                   # master switch; false emits nothing
+    message_redaction: false         # true -> x-litellm-enable-message-redaction: true
+    timeout: ""                      # duration ("300s") or raw seconds ("300"); -> x-litellm-timeout
+    num_retries: 0                   # only emitted when > 0; -> x-litellm-num-retries
+    enable_message_redaction_header: "x-litellm-enable-message-redaction"
+    timeout_header: "x-litellm-timeout"
+    num_retries_header: "x-litellm-num-retries"
 
 body_policy:
   enabled: true

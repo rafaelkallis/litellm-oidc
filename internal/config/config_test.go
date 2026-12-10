@@ -394,6 +394,206 @@ litellm:
 	}
 }
 
+// minimalYAML is the smallest valid config used by the governance tests.
+const minimalYAML = `
+oidc:
+  issuer_url: "https://auth.example.com"
+  audiences: ["aud"]
+litellm:
+  base_url: "http://litellm:4000"
+`
+
+// TC-HDR-07 config side: an omitted governance block leaves the feature off
+// and fills the spec's default header names.
+func TestLoadGovernanceDefaults(t *testing.T) {
+	setenv(t, map[string]string{"LITELLM_SERVICE_API_KEY": "test-k"})
+	cfg, err := Load(writeConfig(t, minimalYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	g := cfg.Headers.Governance
+	if g.Enabled {
+		t.Error("governance.enabled = true, want false (off by default)")
+	}
+	if g.MessageRedaction {
+		t.Error("governance.message_redaction = true, want false")
+	}
+	if g.Timeout != "" {
+		t.Errorf("governance.timeout = %q, want empty", g.Timeout)
+	}
+	if g.NumRetries != 0 {
+		t.Errorf("governance.num_retries = %d, want 0", g.NumRetries)
+	}
+	for name, got := range map[string]string{
+		"enable_message_redaction_header": g.EnableMessageRedactionHeader,
+		"timeout_header":                  g.TimeoutHeader,
+		"num_retries_header":              g.NumRetriesHeader,
+	} {
+		want := map[string]string{
+			"enable_message_redaction_header": "x-litellm-enable-message-redaction",
+			"timeout_header":                  "x-litellm-timeout",
+			"num_retries_header":              "x-litellm-num-retries",
+		}[name]
+		if got != want {
+			t.Errorf("governance.%s = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// TC-HDR-07 config side: an explicit governance block is parsed, including
+// header-name overrides, and the timeout is normalized to LiteLLM seconds.
+func TestLoadGovernanceEnabled(t *testing.T) {
+	setenv(t, map[string]string{"LITELLM_SERVICE_API_KEY": "test-k"})
+	cfg, err := Load(writeConfig(t, minimalYAML+`
+headers:
+  governance:
+    enabled: true
+    message_redaction: true
+    timeout: "300s"
+    num_retries: 3
+    enable_message_redaction_header: "x-acme-redact"
+    timeout_header: "x-acme-timeout"
+    num_retries_header: "x-acme-retries"
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	g := cfg.Headers.Governance
+	if !g.Enabled || !g.MessageRedaction {
+		t.Errorf("governance switches = enabled:%v redaction:%v, want both true", g.Enabled, g.MessageRedaction)
+	}
+	if g.Timeout != "300s" {
+		t.Errorf("governance.timeout = %q, want 300s", g.Timeout)
+	}
+	if g.NumRetries != 3 {
+		t.Errorf("governance.num_retries = %d, want 3", g.NumRetries)
+	}
+	if g.EnableMessageRedactionHeader != "x-acme-redact" ||
+		g.TimeoutHeader != "x-acme-timeout" ||
+		g.NumRetriesHeader != "x-acme-retries" {
+		t.Errorf("governance header names = %+v, want overrides", g)
+	}
+	seconds, ok, err := g.TimeoutSeconds()
+	if err != nil || !ok || seconds != "300" {
+		t.Errorf("TimeoutSeconds() = %q, %v, %v; want \"300\", true, nil", seconds, ok, err)
+	}
+}
+
+// TC-HDR-07 config side: every governance field is overridable via the
+// LITELLM_OIDC_<SECTION>_<FIELD> convention, including nested blocks.
+func TestLoadGovernanceEnvOverrides(t *testing.T) {
+	setenv(t, map[string]string{
+		"LITELLM_SERVICE_API_KEY":                                         "test-k",
+		"LITELLM_OIDC_HEADERS_GOVERNANCE_ENABLED":                         "true",
+		"LITELLM_OIDC_HEADERS_GOVERNANCE_MESSAGE_REDACTION":               "true",
+		"LITELLM_OIDC_HEADERS_GOVERNANCE_TIMEOUT":                         "90s",
+		"LITELLM_OIDC_HEADERS_GOVERNANCE_NUM_RETRIES":                     "2",
+		"LITELLM_OIDC_HEADERS_GOVERNANCE_ENABLE_MESSAGE_REDACTION_HEADER": "x-env-redact",
+		"LITELLM_OIDC_HEADERS_GOVERNANCE_TIMEOUT_HEADER":                  "x-env-timeout",
+		"LITELLM_OIDC_HEADERS_GOVERNANCE_NUM_RETRIES_HEADER":              "x-env-retries",
+	})
+	cfg, err := Load(writeConfig(t, minimalYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	g := cfg.Headers.Governance
+	if !g.Enabled || !g.MessageRedaction {
+		t.Errorf("governance switches = enabled:%v redaction:%v, want both true", g.Enabled, g.MessageRedaction)
+	}
+	if g.Timeout != "90s" {
+		t.Errorf("governance.timeout = %q, want 90s", g.Timeout)
+	}
+	if g.NumRetries != 2 {
+		t.Errorf("governance.num_retries = %d, want 2", g.NumRetries)
+	}
+	if g.EnableMessageRedactionHeader != "x-env-redact" ||
+		g.TimeoutHeader != "x-env-timeout" ||
+		g.NumRetriesHeader != "x-env-retries" {
+		t.Errorf("governance header names = %+v, want env overrides", g)
+	}
+}
+
+// TC-HDR-07 config side: nonsense governance values are rejected at load.
+func TestLoadGovernanceInvalid(t *testing.T) {
+	setenv(t, map[string]string{"LITELLM_SERVICE_API_KEY": "test-k"})
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"negative num_retries", "    num_retries: -1\n"},
+		{"unparsable timeout", "    timeout: \"soon\"\n"},
+		{"negative timeout", "    timeout: \"-5s\"\n"},
+		{"non-finite timeout", "    timeout: \"NaN\"\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfig(t, minimalYAML+"headers:\n  governance:\n    enabled: true\n"+tc.body)
+			if _, err := Load(path); err == nil {
+				t.Errorf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+// Empty governance header names are rejected by Validate; Load fills defaults
+// first, so this exercises the defensive validation directly.
+func TestValidateGovernanceHeaderNames(t *testing.T) {
+	setenv(t, map[string]string{"LITELLM_SERVICE_API_KEY": "test-k"})
+	cases := map[string]func(*Config){
+		"enable_message_redaction_header": func(c *Config) { c.Headers.Governance.EnableMessageRedactionHeader = "" },
+		"timeout_header":                  func(c *Config) { c.Headers.Governance.TimeoutHeader = "" },
+		"num_retries_header":              func(c *Config) { c.Headers.Governance.NumRetriesHeader = "" },
+	}
+	for name, mutate := range cases {
+		cfg, err := Load(writeConfig(t, minimalYAML))
+		if err != nil {
+			t.Fatalf("%s: Load: %v", name, err)
+		}
+		mutate(cfg)
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("expected validation error for empty %s", name)
+		}
+	}
+}
+
+// TimeoutSeconds accepts durations and bare seconds and normalizes to the
+// decimal seconds LiteLLM's x-litellm-timeout expects.
+func TestGovernanceTimeoutSeconds(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantOK  bool
+		wantErr bool
+	}{
+		{"", "", false, false},
+		{"300s", "300", true, false},
+		{"5m", "300", true, false},
+		{"0.5s", "0.5", true, false},
+		{"300", "300", true, false},
+		{"0.25", "0.25", true, false},
+		{"0", "0", true, false},
+		{"soon", "", false, true},
+		{"-5s", "", false, true},
+		{"-1", "", false, true},
+		{"NaN", "", false, true},
+		{"+Inf", "", false, true},
+	}
+	for _, tc := range cases {
+		got, ok, err := Governance{Timeout: tc.in}.TimeoutSeconds()
+		if (err != nil) != tc.wantErr {
+			t.Errorf("TimeoutSeconds(%q) err = %v, wantErr %v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("TimeoutSeconds(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
 func containsAny(s string, substrings ...string) bool {
 	for _, sub := range substrings {
 		if len(sub) != 0 && len(s) >= len(sub) {

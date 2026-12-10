@@ -60,6 +60,17 @@ headers:
     - "team:{team_id}"
     - "project:{project_id}"
     - "client:{client_id}"
+  # Optional governance/reliability headers (FR-3, TC-HDR-07). Off by default;
+  # when enabled is false nothing below is emitted.
+  governance:
+    enabled: false                  # master switch
+    message_redaction: false        # true -> x-litellm-enable-message-redaction: true
+    timeout: ""                     # e.g. "300s", "5m" or "300" (raw seconds) -> x-litellm-timeout
+    num_retries: 0                  # only emitted when > 0 -> x-litellm-num-retries
+    # Header names may be overridden; these are the defaults.
+    enable_message_redaction_header: "x-litellm-enable-message-redaction"
+    timeout_header: "x-litellm-timeout"
+    num_retries_header: "x-litellm-num-retries"
 
 body_policy:
   enabled: true

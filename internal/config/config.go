@@ -11,6 +11,9 @@ package config
 
 import (
 	"fmt"
+	"math"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -92,14 +95,65 @@ type Mapping struct {
 	AllowedProjectsByOrg map[string][]string `yaml:"allowed_projects_by_org"`
 }
 
+// Governance holds optional governance/reliability header injection settings
+// (specification FR-3, TC-HDR-07). The feature is off by default: when Enabled
+// is false no governance header is emitted, so behavior matches a configuration
+// without this block.
+type Governance struct {
+	// Enabled is the master switch. When false, nothing in this block is
+	// emitted regardless of the other values.
+	Enabled bool `yaml:"enabled"`
+	// MessageRedaction, when true, sends the redaction header with value
+	// "true" (LiteLLM enables per-request message redaction for that value).
+	MessageRedaction bool `yaml:"message_redaction"`
+	// Timeout is a duration string ("300s", "5m") or a raw number of
+	// seconds ("300", "0.5"). It is emitted as the seconds value LiteLLM
+	// expects; empty means "not configured" (no header).
+	Timeout string `yaml:"timeout"`
+	// NumRetries is emitted only when greater than zero; zero means "not
+	// configured" (no header).
+	NumRetries int `yaml:"num_retries"`
+
+	// Header names. Empty values fall back to the defaults below.
+	EnableMessageRedactionHeader string `yaml:"enable_message_redaction_header"`
+	TimeoutHeader                string `yaml:"timeout_header"`
+	NumRetriesHeader             string `yaml:"num_retries_header"`
+}
+
+// TimeoutSeconds renders Governance.Timeout as the decimal number of seconds
+// LiteLLM expects for x-litellm-timeout (a float, e.g. "300" or "0.5"). A
+// duration string ("300s") is converted to seconds; a bare number is taken as
+// seconds as-is. ok is false when Timeout is empty (not configured).
+func (g Governance) TimeoutSeconds() (seconds string, ok bool, err error) {
+	raw := strings.TrimSpace(g.Timeout)
+	if raw == "" {
+		return "", false, nil
+	}
+	if d, perr := time.ParseDuration(raw); perr == nil {
+		if d < 0 {
+			return "", false, fmt.Errorf("must be non-negative, got %q", g.Timeout)
+		}
+		return strconv.FormatFloat(d.Seconds(), 'f', -1, 64), true, nil
+	}
+	f, ferr := strconv.ParseFloat(raw, 64)
+	if ferr != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return "", false, fmt.Errorf("expected a duration (e.g. \"300s\") or a number of seconds, got %q", g.Timeout)
+	}
+	if f < 0 {
+		return "", false, fmt.Errorf("must be non-negative, got %q", g.Timeout)
+	}
+	return strconv.FormatFloat(f, 'f', -1, 64), true, nil
+}
+
 // Headers holds ingress header stripping and upstream header injection names.
 type Headers struct {
-	StripPrefixes   []string `yaml:"strip_prefixes"`
-	EndUserIDHeader string   `yaml:"end_user_id_header"`
-	MetadataHeader  string   `yaml:"metadata_header"`
-	TagsHeader      string   `yaml:"tags_header"`
-	TraceIDHeader   string   `yaml:"trace_id_header"`
-	TagFormat       []string `yaml:"tag_format"`
+	StripPrefixes   []string   `yaml:"strip_prefixes"`
+	EndUserIDHeader string     `yaml:"end_user_id_header"`
+	MetadataHeader  string     `yaml:"metadata_header"`
+	TagsHeader      string     `yaml:"tags_header"`
+	TraceIDHeader   string     `yaml:"trace_id_header"`
+	TagFormat       []string   `yaml:"tag_format"`
+	Governance      Governance `yaml:"governance"`
 }
 
 // BodyPolicy holds request-body inspection rules (JSON bodies only).
